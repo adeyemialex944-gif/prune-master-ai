@@ -1795,6 +1795,13 @@ export default function App() {
       })
 
       if (!res.ok) {
+        if (res.status === 404) {
+          setAnalyzingVideo(null)
+          setDiscoveredMoments([])
+          setSelectedMomentIds({})
+          alert('This video is no longer on the server (it was deleted). Please select or upload an active video from the Library.')
+          return
+        }
         throw new Error(`Cut request failed with status ${res.status}`)
       }
 
@@ -2402,6 +2409,16 @@ export default function App() {
       if (res.ok) {
         if (selectedPreviewVideo?.id === id) setSelectedPreviewVideo(null)
         if (activeTranscriptVideo?.id === id) setActiveTranscriptVideo(null)
+        if (analyzingVideo?.id === id) {
+          setAnalyzingVideo(null)
+          setDiscoveredMoments([])
+          setSelectedMomentIds({})
+        }
+        setVideos(prev => {
+          const updated = prev.filter(v => v.id !== id)
+          try { localStorage.setItem('pm_cached_videos_v1', JSON.stringify(updated.slice(0, 40))) } catch {}
+          return updated
+        })
         loadVideos()
         loadClips()
         checkHealth()
