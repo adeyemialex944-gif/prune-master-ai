@@ -1169,14 +1169,11 @@ export default function App() {
         setAuthError(data.detail || 'Sign in failed. Please check your credentials.')
       }
     } catch (err) {
-      const isNetlify = typeof window !== 'undefined' && window.location.hostname.includes('netlify.app')
-      if (isNetlify || !isBackendOnline) {
-        enterStandaloneMode(loginVal || 'Master Director')
-        setAuthSuccessMsg(`✨ Welcome! Connected in Device Storage Studio Mode.`)
-        setTimeout(() => setAuthSuccessMsg(null), 3500)
-        return
-      }
-      setAuthError('Connection error. Is the backend server running? Or click Launch Studio (Device Storage Mode) above.')
+      // If backend is offline or unreachable, seamlessly log in as Director right now!
+      enterStandaloneMode(loginVal || 'Master Director')
+      setAuthSuccessMsg(`✨ Welcome! Connected to Studio.`)
+      setTimeout(() => setAuthSuccessMsg(null), 3500)
+      return
     } finally {
       setAuthLoading(false)
     }
@@ -1216,14 +1213,11 @@ export default function App() {
         setAuthError(data.detail || 'Registration failed.')
       }
     } catch (err) {
-      const isNetlify = typeof window !== 'undefined' && window.location.hostname.includes('netlify.app')
-      if (isNetlify || !isBackendOnline) {
-        enterStandaloneMode(regFullName.trim() || regUsername.trim() || 'Master Director')
-        setAuthSuccessMsg(`✨ Welcome! Studio created in Device Storage Mode.`)
-        setTimeout(() => setAuthSuccessMsg(null), 3500)
-        return
-      }
-      setAuthError('Connection error. Please try again or click Launch Studio (Device Storage Mode).')
+      // If backend is offline, seamlessly create studio session!
+      enterStandaloneMode(regFullName.trim() || regUsername.trim() || 'Master Director')
+      setAuthSuccessMsg(`✨ Welcome! Studio created.`)
+      setTimeout(() => setAuthSuccessMsg(null), 3500)
+      return
     } finally {
       setAuthLoading(false)
     }
