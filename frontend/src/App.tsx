@@ -574,16 +574,18 @@ export default function App() {
     setIsChecking(true)
     try {
       const authHeaders: Record<string, string> = authToken ? { Authorization: `Bearer ${authToken}` } : {}
-      const [healthRes, statsRes] = await Promise.all([
-        fetch('/api/health'),
-        fetch('/api/stats', { headers: authHeaders })
-      ])
-      if (healthRes.ok && statsRes.ok) {
+      const healthRes = await fetch('/api/health')
+      if (healthRes.ok) {
         const healthJson: HealthData = await healthRes.json()
-        const statsJson: StatsData = await statsRes.json()
         setHealth(healthJson)
-        setStats(statsJson)
         setIsBackendOnline(true)
+        try {
+          const statsRes = await fetch('/api/stats', { headers: authHeaders })
+          if (statsRes.ok) {
+            const statsJson: StatsData = await statsRes.json()
+            setStats(statsJson)
+          }
+        } catch {}
       } else {
         setIsBackendOnline(false)
       }
@@ -2544,20 +2546,6 @@ export default function App() {
               <h2 className="text-lg font-bold text-white">Prune Master AI Studio Access</h2>
               <p className="text-xs text-zinc-400 mt-1 max-w-sm mx-auto">
                 Sign up to create your own personal reels studio, or sign in to your approved account.
-              </p>
-            </div>
-            {/* Quick Standalone / Device Storage Mode Button */}
-            <div className="px-6 pt-4 pb-3 border-b border-[#1f1f2b] bg-[#0c0c11]">
-              <button
-                type="button"
-                onClick={() => enterStandaloneMode()}
-                className="w-full py-2.5 px-3 rounded-xl bg-gradient-to-r from-purple-900/90 via-indigo-900/90 to-purple-800/90 hover:from-purple-800 hover:to-indigo-800 border border-purple-500/50 text-white text-xs font-bold shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <HardDrive className="h-4 w-4 text-yellow-300" />
-                <span>Launch Studio (Device Storage Mode)</span>
-              </button>
-              <p className="text-[10px] text-zinc-400 text-center mt-1.5">
-                Zero cloud server needed • Works 100% on Phone & Laptop
               </p>
             </div>
             {/* Mode Switcher Tabs */}

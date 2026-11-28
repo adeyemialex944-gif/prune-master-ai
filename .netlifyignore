@@ -19,6 +19,12 @@ backend/
 cloudflared.exe
 ngrok.exe
 
+# Large archives & zips
+*.zip
+*.tar
+*.gz
+*.7z
+
 # Large media files (videos, audio, clips)
 *.mp4
 *.mp3
