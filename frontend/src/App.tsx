@@ -2307,6 +2307,49 @@ export default function App() {
   }
   const startUpload = () => {
     if (!selectedFile) return
+
+    const isNetlify = typeof window !== 'undefined' && window.location.hostname.includes('netlify.app')
+    if (isNetlify || !isBackendOnline) {
+      // In Device Storage Mode, load the video directly into the Editor with 0 server upload!
+      const objectUrl = URL.createObjectURL(selectedFile)
+      const cleanTitle = selectedFile.name.replace(/\.[^/.]+$/, '')
+      const localItem: VideoItem = {
+        id: Date.now(),
+        filename: selectedFile.name,
+        original_name: selectedFile.name,
+        duration_seconds: 60,
+        file_size_bytes: selectedFile.size,
+        width: 1920,
+        height: 1080,
+        status: 'completed',
+        audio_path: null,
+        thumbnail_path: null,
+        transcript_path: null,
+        created_at: new Date().toISOString()
+      }
+      setUploadedVideoResult(localItem)
+      setSelectedFile(null)
+      setVideos(prev => [localItem, ...prev.filter(v => v.id !== localItem.id)])
+      setEditorClip({
+        id: Date.now(),
+        video_id: localItem.id,
+        title: cleanTitle,
+        start_time: 0,
+        end_time: 60,
+        aspect_ratio: '9:16',
+        file_path: objectUrl,
+        thumbnail_path: null,
+        status: 'ready',
+        caption_style: 'beast',
+        created_at: new Date().toISOString(),
+        localBlobUrl: objectUrl,
+        rawBlob: selectedFile,
+        isDeviceStored: true
+      })
+      setActiveTab('editor')
+      return
+    }
+
     setIsUploading(true)
     setUploadProgress(0)
     setUploadError(null)
