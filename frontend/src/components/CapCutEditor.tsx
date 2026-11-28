@@ -1052,9 +1052,21 @@ export function CapCutEditor({ clip, onClose, onClipUpdated }: CapCutEditorProps
             let activePct = videoCropX
             if (framingMode === 'smart_face' && keyframeCrops && keyframeCrops.length > 0) {
               const relSec = Math.max(0, currentT - trimStart)
-              const match = keyframeCrops.filter(k => k.t <= relSec).slice(-1)[0] || keyframeCrops[0]
-              if (match && typeof match.crop_x_percent === 'number') {
-                activePct = match.crop_x_percent
+              if (keyframeCrops.length === 1) {
+                activePct = keyframeCrops[0].crop_x_percent
+              } else {
+                // Smooth cosine-interpolated camera glide between keyframes
+                const prev = keyframeCrops.filter(k => k.t <= relSec).slice(-1)[0]
+                const next = keyframeCrops.find(k => k.t > relSec)
+                if (prev && next && prev !== next && next.t > prev.t) {
+                  const progress = Math.max(0, Math.min(1, (relSec - prev.t) / (next.t - prev.t)))
+                  const eased = 0.5 * (1 - Math.cos(Math.PI * progress))
+                  activePct = prev.crop_x_percent + (next.crop_x_percent - prev.crop_x_percent) * eased
+                } else if (prev) {
+                  activePct = prev.crop_x_percent
+                } else if (next) {
+                  activePct = next.crop_x_percent
+                }
               }
             }
             // Exact horizontal framing factor matching preview (0% = left, 50% = center, 100% = right)
