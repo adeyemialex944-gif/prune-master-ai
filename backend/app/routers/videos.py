@@ -48,7 +48,7 @@ from app.services.video_service import (
 
 from app.services.transcription_service import transcribe_audio_file
 
-from app.services.highlight_service import extract_video_highlights
+from app.services.highlight_service import extract_video_highlights, find_best_internal_hook
 
 from app.services.render_service import (
 
@@ -457,6 +457,11 @@ def run_mine_clips_worker(
 
 
 
+            # Cold-Open Hook Extraction: take the strongest 2.5-5.5s important moment inside the clip
+            internal_hook = find_best_internal_hook(tdata, clip.start_time, clip.end_time) if tdata else None
+            hook_s = internal_hook["hook_start"] if internal_hook else None
+            hook_e = internal_hook["hook_end"] if internal_hook else None
+
             # ASS subtitles if enabled
 
             ass_file = None
@@ -479,7 +484,11 @@ def run_mine_clips_worker(
 
                     resolution=resolution,
 
-                    aspect_ratio=aspect_ratio
+                    aspect_ratio=aspect_ratio,
+
+                    hook_start=hook_s,
+
+                    hook_end=hook_e
 
                 )
 
@@ -529,7 +538,11 @@ def run_mine_clips_worker(
 
                 burn_captions=burn_captions,
 
-                aspect_ratio=aspect_ratio
+                aspect_ratio=aspect_ratio,
+
+                hook_start=hook_s,
+
+                hook_end=hook_e
 
             )
 
@@ -1805,6 +1818,12 @@ def run_cut_selected_segments_worker(
             clip.thumbnail_path = f"/media/temp/{thumb_name}"
             db.commit()
 
+            # Cold-Open Hook Extraction: take the strongest 2.5-5.5s important moment inside the clip
+            # and place it at the very start (0:00) as a hook before the full clip plays.
+            internal_hook = find_best_internal_hook(tdata, clip.start_time, clip.end_time) if tdata else None
+            hook_s = internal_hook["hook_start"] if internal_hook else None
+            hook_e = internal_hook["hook_end"] if internal_hook else None
+
             # ASS subtitles if enabled
             ass_file = None
             if burn_captions and tdata:
@@ -1816,7 +1835,9 @@ def run_cut_selected_segments_worker(
                     output_ass_path=ass_file,
                     style_name=caption_style,
                     resolution=resolution,
-                    aspect_ratio=aspect_ratio
+                    aspect_ratio=aspect_ratio,
+                    hook_start=hook_s,
+                    hook_end=hook_e
                 )
 
             out_name = f"clip_{clip.id}.mp4"
@@ -1841,7 +1862,9 @@ def run_cut_selected_segments_worker(
                 progress_callback=render_cb,
                 resolution=resolution,
                 burn_captions=burn_captions,
-                aspect_ratio=aspect_ratio
+                aspect_ratio=aspect_ratio,
+                hook_start=hook_s,
+                hook_end=hook_e
             )
 
             clip.file_path = f"/media/clips/{out_name}"

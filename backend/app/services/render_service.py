@@ -70,7 +70,9 @@ def generate_ass_subtitle_file(
     edited_segments: Optional[List[Dict[str, Any]]] = None,
     watermark: bool = False,
     watermark_text: str = "ClipMaster AI",
-    burn_captions: bool = True
+    burn_captions: bool = True,
+    hook_start: Optional[float] = None,
+    hook_end: Optional[float] = None
 ) -> bool:
     """
     Generates an Advanced SubStation Alpha (.ass) subtitle file specifically styled
@@ -93,67 +95,74 @@ def generate_ass_subtitle_file(
         if not seg.get("erased", False) and str(seg.get("text", "")).strip() != ""
     ]
     
-    # 1. Extract all words falling inside the clip window
+    # 1. Extract all words falling inside the clip window (plus optional cold-open hook prepended at t=0)
     clip_words = []
     clip_dur = max(0.1, clip_end - clip_start)
+    has_cold_open = (
+        hook_start is not None
+        and hook_end is not None
+        and (hook_end - hook_start) >= 2.0
+    )
+    hook_dur = (hook_end - hook_start) if has_cold_open else 0.0
 
-    for seg in segments:
-        seg_text = seg.get("text", "").strip()
-        if not seg_text:
-            continue
+    def _collect_words_for_window(w_start_abs: float, w_end_abs: float, time_offset: float):
+        win_dur = max(0.1, w_end_abs - w_start_abs)
+        for seg in segments:
+            seg_text = seg.get("text", "").strip()
+            if not seg_text:
+                continue
 
-        seg_words = seg.get("words", [])
+            seg_words = seg.get("words", [])
+            raw_s_start = float(seg.get("start", 0.0))
+            raw_s_end = float(seg.get("end", raw_s_start + 1.0))
+            abs_s_start = float(seg.get("abs_start", raw_s_start))
+            abs_s_end = float(seg.get("abs_end", raw_s_end))
 
-        # Check if segment falls within the clip window [clip_start, clip_end]
-        raw_s_start = float(seg.get("start", 0.0))
-        raw_s_end = float(seg.get("end", raw_s_start + 1.0))
-        abs_s_start = float(seg.get("abs_start", raw_s_start))
-        abs_s_end = float(seg.get("abs_end", raw_s_end))
+            if abs_s_end <= w_start_abs or abs_s_start >= w_end_abs:
+                continue
 
-        if abs_s_end <= clip_start or abs_s_start >= clip_end:
-            continue
+            seg_rel_start = max(0.0, abs_s_start - w_start_abs)
+            seg_rel_end = min(win_dur, abs_s_end - w_start_abs)
 
-        seg_rel_start = max(0.0, abs_s_start - clip_start)
-        seg_rel_end = min(clip_dur, abs_s_end - clip_start)
+            words_joined = " ".join([w.get("word", "") for w in seg_words]).strip() if seg_words else ""
+            text_was_edited = bool(words_joined and words_joined.lower() != seg_text.lower())
 
-        # Check if user edited the segment text
-        words_joined = " ".join([w.get("word", "") for w in seg_words]).strip() if seg_words else ""
-        text_was_edited = bool(words_joined and words_joined.lower() != seg_text.lower())
+            if seg_words and not text_was_edited:
+                for w in seg_words:
+                    w_raw_start = float(w.get("start", 0.0))
+                    w_raw_end = float(w.get("end", w_raw_start + 0.2))
+                    w_abs_start = float(w.get("abs_start", w_raw_start))
+                    w_abs_end = float(w.get("abs_end", w_raw_end))
+                    w_str = w.get("word", "").strip()
+                    if not w_str:
+                        continue
 
-        if seg_words and not text_was_edited:
-            for w in seg_words:
-                w_raw_start = float(w.get("start", 0.0))
-                w_raw_end = float(w.get("end", w_raw_start + 0.2))
-                w_abs_start = float(w.get("abs_start", w_raw_start))
-                w_abs_end = float(w.get("abs_end", w_raw_end))
-                w_str = w.get("word", "").strip()
-                if not w_str:
-                    continue
+                    if w_abs_end <= w_start_abs or w_abs_start >= w_end_abs:
+                        continue
 
-                if w_abs_end <= clip_start or w_abs_start >= clip_end:
-                    continue
-
-                w_rel_start = max(0.0, w_abs_start - clip_start)
-                w_rel_end = min(clip_dur, max(w_rel_start + 0.1, w_abs_end - clip_start))
-                clip_words.append({
-                    "word": w_str,
-                    "start": round(w_rel_start, 2),
-                    "end": round(w_rel_end, 2)
-                })
-        elif seg_text:
-            # Re-synthesize words across the segment range if edited or no word timestamps
-            split_words = seg_text.split()
-            if split_words:
-                total_span = max(0.4, seg_rel_end - seg_rel_start)
-                word_dur = total_span / len(split_words)
-                for idx, sw in enumerate(split_words):
-                    ws = seg_rel_start + idx * word_dur
-                    we = min(seg_rel_end, ws + word_dur)
+                    w_rel_start = max(0.0, w_abs_start - w_start_abs) + time_offset
+                    w_rel_end = min(win_dur, max(w_rel_start - time_offset + 0.1, w_abs_end - w_start_abs)) + time_offset
                     clip_words.append({
-                        "word": sw,
-                        "start": round(ws, 2),
-                        "end": round(we, 2)
+                        "word": w_str,
+                        "start": round(w_rel_start, 2),
+                        "end": round(w_rel_end, 2)
                     })
+            elif seg_text:
+                split_words = seg_text.split()
+                if split_words:
+                    word_dur = max(0.15, (seg_rel_end - seg_rel_start) / len(split_words))
+                    for idx, w_str in enumerate(split_words):
+                        ws = seg_rel_start + (idx * word_dur) + time_offset
+                        we = min(win_dur + time_offset, ws + word_dur)
+                        clip_words.append({
+                            "word": w_str,
+                            "start": round(ws, 2),
+                            "end": round(we, 2)
+                        })
+
+    if has_cold_open:
+        _collect_words_for_window(float(hook_start), float(hook_end), 0.0)
+    _collect_words_for_window(clip_start, clip_end, hook_dur)
 
     # Determine if single-word or phrase rendering
     is_word_by_word = (
@@ -452,7 +461,9 @@ def render_vertical_clip(
     vocal_boost: bool = False,
     transition: str = "none",
     crop_x_percent: Optional[float] = None,
-    video_quality: str = "high"
+    video_quality: str = "high",
+    hook_start: Optional[float] = None,
+    hook_end: Optional[float] = None
 ) -> bool:
     """
     Renders a clip (9:16 vertical or 16:9 widescreen) using FFmpeg with framing
@@ -607,27 +618,73 @@ def render_vertical_clip(
         bufsize_val = "60M" if is_4k else "36M"
         audio_bitrate = "320k"
 
-    cmd = [
-        ffmpeg_bin,
-        "-y",
-        "-threads", "0",
-        "-ss", str(start_time),
-        "-t", str(duration),
-        "-i", str(source_video_path),
-        "-filter_complex", filtergraph,
-        "-c:v", "libx264",
-        "-preset", preset_val,
-        "-crf", crf_val,
-        "-tune", "film",
-        "-profile:v", "high",
-        "-level", "5.1" if is_4k else "4.2",
-        "-maxrate", maxrate_val,
-        "-bufsize", bufsize_val,
-        "-pix_fmt", "yuv420p"
-    ]
+    has_cold_open = (
+        hook_start is not None
+        and hook_end is not None
+        and (hook_end - hook_start) >= 2.0
+    )
+    hook_dur = round(float(hook_end - hook_start), 3) if has_cold_open else 0.0
 
-    if af_filters:
-        cmd.extend(["-af", ", ".join(af_filters)])
+    if has_cold_open:
+        # Prepend 2.5-5.5s cold-open hook at t=0 before main clip
+        if "[0:v]" in filtergraph:
+            v_chain = filtergraph.replace("[0:v]", "[v_cat]", 1) + "[v_out]"
+        else:
+            v_chain = f"[v_cat]{filtergraph}[v_out]"
+
+        if af_filters:
+            a_chain = f";[a_cat]{', '.join(af_filters)}[a_out]"
+            a_map = "[a_out]"
+        else:
+            a_chain = ""
+            a_map = "[a_cat]"
+
+        full_filter = f"[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v_cat][a_cat];{v_chain}{a_chain}"
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-threads", "0",
+            "-ss", str(hook_start),
+            "-t", str(hook_dur),
+            "-i", str(source_video_path),
+            "-ss", str(start_time),
+            "-t", str(duration),
+            "-i", str(source_video_path),
+            "-filter_complex", full_filter,
+            "-map", "[v_out]",
+            "-map", a_map,
+            "-c:v", "libx264",
+            "-preset", preset_val,
+            "-crf", crf_val,
+            "-tune", "film",
+            "-profile:v", "high",
+            "-level", "5.1" if is_4k else "4.2",
+            "-maxrate", maxrate_val,
+            "-bufsize", bufsize_val,
+            "-pix_fmt", "yuv420p"
+        ]
+    else:
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-threads", "0",
+            "-ss", str(start_time),
+            "-t", str(duration),
+            "-i", str(source_video_path),
+            "-filter_complex", filtergraph,
+            "-c:v", "libx264",
+            "-preset", preset_val,
+            "-crf", crf_val,
+            "-tune", "film",
+            "-profile:v", "high",
+            "-level", "5.1" if is_4k else "4.2",
+            "-maxrate", maxrate_val,
+            "-bufsize", bufsize_val,
+            "-pix_fmt", "yuv420p"
+        ]
+
+        if af_filters:
+            cmd.extend(["-af", ", ".join(af_filters)])
 
     cmd.extend([
         "-c:a", "aac",

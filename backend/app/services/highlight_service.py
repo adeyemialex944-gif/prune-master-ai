@@ -596,3 +596,88 @@ def extract_video_highlights(
     )
     segs = transcript.get("segments", [])
     return [snap_to_hook_start(r, segs, min_duration=min_duration) for r in rule_only]
+
+
+def find_best_internal_hook(
+    transcript: Dict[str, Any],
+    clip_start: float,
+    clip_end: float,
+    min_hook_dur: float = 2.5,
+    max_hook_dur: float = 5.5
+) -> Optional[Dict[str, Any]]:
+    """
+    Cold-Open Hook Finder:
+    Scans inside [clip_start + 5.0, clip_end] for the single most explosive,
+    attention-grabbing 2.5s-5.5s viral statement to place at the very start (0:00)
+    of the rendered short as a teaser hook before the full clip plays.
+    """
+    clip_dur = clip_end - clip_start
+    if clip_dur < 12.0 or not transcript:
+        return None
+
+    segments = transcript.get("segments", [])
+    if not segments:
+        return None
+
+    # Only look at segments starting at least 4.5s after clip_start so we don't repeat the opener
+    candidate_segs = [
+        s for s in segments
+        if float(s.get("start", 0.0)) >= (clip_start + 4.5)
+        and float(s.get("end", 0.0)) <= clip_end
+    ]
+    if not candidate_segs:
+        return None
+
+    best_hook = None
+    best_score = -1.0
+
+    for i in range(len(candidate_segs)):
+        h_start = float(candidate_segs[i]["start"])
+        texts = []
+        for j in range(i, len(candidate_segs)):
+            h_end = float(candidate_segs[j]["end"])
+            dur = h_end - h_start
+            texts.append(str(candidate_segs[j].get("text", "")).strip())
+            if dur < min_hook_dur:
+                continue
+            if dur > max_hook_dur:
+                break
+
+            combined = " ".join(texts).strip()
+            lower = combined.lower()
+            words = re.findall(r'\b[a-zA-Z]+\b', lower)
+            if len(words) < 4:
+                continue
+
+            # Score viral hook impact
+            score = 0.0
+            if any(lower.startswith(h) for h in HOOK_STARTERS):
+                score += 20.0
+            if any(v in lower for v in VIRAL_STATEMENT_MARKERS):
+                score += 28.0
+            if any(m in lower for m in CLIMAX_MARKERS):
+                score += 22.0
+            if "?" in combined or "!" in combined:
+                score += 14.0
+            kw_hits = sum(1 for w in words if w in SERMON_KEYWORDS or w in PODCAST_KEYWORDS)
+            score += min(25.0, kw_hits * 6.0)
+            # Prefer clean sentence boundaries
+            if combined and combined[0].isupper():
+                score += 6.0
+            if combined and combined[-1] in ".!?":
+                score += 8.0
+
+            if score > best_score:
+                best_score = score
+                best_hook = {
+                    "hook_start": round(h_start, 2),
+                    "hook_end": round(h_end, 2),
+                    "hook_duration": round(dur, 2),
+                    "hook_text": combined,
+                    "score": round(score, 1)
+                }
+
+    # Only prepend if the internal moment is genuinely strong
+    if best_hook and best_score >= 22.0:
+        return best_hook
+    return None
