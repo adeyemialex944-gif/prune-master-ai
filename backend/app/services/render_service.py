@@ -537,6 +537,23 @@ def render_vertical_clip(
                 f"[bg][fg]overlay=(W-w)/2:(H-h)/2"
             )
 
+    # 1b. Studio Video Quality Remaster & Low-Res Upscale Optimizer
+    # Detects low-resolution/compressed sources (<720p) and applies stronger de-blocking,
+    # detail sharpening, and studio color/contrast grading BEFORE burning subtitles.
+    try:
+        import cv2
+        _cap = cv2.VideoCapture(str(source_video_path))
+        _src_h = int(_cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) if _cap.isOpened() else 1080
+        _cap.release()
+    except Exception:
+        _src_h = 1080
+
+    if _src_h > 0 and _src_h < 720:
+        logger.info(f"Low-res source detected ({_src_h}p). Applying Deep Studio Remaster & Upscale Enhancement.")
+        filtergraph += ",hqdn3d=2.0:1.5:5.0:4.0,unsharp=5:5:1.15:5:5:0.0,eq=contrast=1.08:brightness=0.02:saturation=1.12"
+    else:
+        filtergraph += ",hqdn3d=1.0:1.0:3.0:3.0,unsharp=5:5:0.65:5:5:0.0,eq=contrast=1.05:brightness=0.01:saturation=1.08"
+
     # 2. Add subtitle / text overlay / watermark burning filter if ASS file is provided and exists
     if subtitle_ass_path and subtitle_ass_path.exists():
         # Clean path for FFmpeg filter on Windows: replace backslashes with forward slashes
@@ -563,7 +580,7 @@ def render_vertical_clip(
         pass
 
     if vocal_boost:
-        af_filters.append("loudnorm=I=-16:TP=-1.5:LRA=11")
+        af_filters.append("highpass=f=85,loudnorm=I=-15:TP=-1.5:LRA=9")
 
     # High-Fidelity Studio Video Engine:
     # Tuned CRF, fast x264 preset, high profile, level 4.2/5.1, and 320k 48kHz pristine audio

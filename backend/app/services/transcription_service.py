@@ -167,7 +167,8 @@ def transcribe_with_gemini_flash(
         audio_b64 = base64.b64encode(audio_bytes).decode("utf-8")
 
         prompt = (
-            "Transcribe the spoken audio in this file verbatim into accurate speech segments with start and end timestamps. "
+            "Transcribe ALL spoken audio in this entire recording verbatim from start to finish into accurate speech segments with start and end timestamps. "
+            "Do NOT summarize, skip, or return example text. Transcribe the actual spoken words across the full duration of the audio. "
             "Break the speech into natural sentences or short thoughts. "
             "For every segment, provide start and end timestamps in seconds, the text, and word-level timestamps in the words array. "
             "Return ONLY a valid JSON object matching this schema:\n"
@@ -177,20 +178,31 @@ def transcribe_with_gemini_flash(
             "    {\n"
             '      "id": 0,\n'
             '      "start": 0.0,\n'
-            '      "end": 3.8,\n'
-            '      "text": "Hello world welcome to this video.",\n'
+            '      "end": 4.2,\n'
+            '      "text": "<verbatim spoken sentence here>",\n'
             '      "words": [\n'
-            '        {"word": "Hello", "start": 0.0, "end": 0.5},\n'
-            '        {"word": "world", "start": 0.5, "end": 0.9},\n'
-            '        {"word": "welcome", "start": 0.9, "end": 1.4},\n'
-            '        {"word": "to", "start": 1.4, "end": 1.7},\n'
-            '        {"word": "this", "start": 1.7, "end": 2.1},\n'
-            '        {"word": "video.", "start": 2.1, "end": 2.9}\n'
+            '        {"word": "<word>", "start": 0.0, "end": 0.4}\n'
             '      ]\n'
             '    }\n'
             '  ]\n'
             '}'
         )
+
+        # Determine actual audio duration to avoid Gemini output-token truncation on long sermons
+        actual_audio_dur = 0.0
+        try:
+            import av
+            with av.open(str(audio_path)) as container:
+                if container.duration:
+                    actual_audio_dur = float(container.duration) / 1_000_000.0
+        except Exception:
+            actual_audio_dur = 0.0
+
+        # Long recordings (> 8 mins) exceed Gemini single-call output token limits for word-level JSON;
+        # use Faster-Whisper directly for complete, accurate full-duration transcription.
+        if actual_audio_dur > 480.0:
+            logger.info(f"Audio duration ({actual_audio_dur:.1f}s > 480s). Using local Faster-Whisper for full-length coverage.")
+            return None
 
         headers = {"Content-Type": "application/json"}
         payload = {
@@ -295,6 +307,12 @@ def transcribe_with_gemini_flash(
                 polished_segments, _ = polish_transcript_segments(formatted_segments)
 
                 total_dur = max(seg["end"] for seg in polished_segments)
+                if actual_audio_dur > 25.0 and total_dur < (actual_audio_dur * 0.35):
+                    logger.warning(
+                        f"Gemini {model} returned truncated transcript ({total_dur:.1f}s vs audio {actual_audio_dur:.1f}s). Rejecting."
+                    )
+                    continue
+
                 if progress_callback:
                     progress_callback(100, f"⚡ Gemini Flash completed in ~4s! ({len(polished_segments)} segments)")
 

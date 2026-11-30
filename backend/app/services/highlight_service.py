@@ -62,6 +62,66 @@ def format_time_label(seconds: float) -> str:
 # Backwards compatible alias
 POWER_KEYWORDS = SERMON_KEYWORDS
 
+WEAK_OPENERS = (
+    "so ", "and ", "um ", "uh ", "okay ", "well ", "now ", "thank you",
+    "hallelujah", "amen", "praise the lord", "turn your", "let's go", "let us"
+)
+
+def snap_to_hook_start(
+    cand: Dict[str, Any],
+    segments: List[Dict[str, Any]],
+    min_duration: float = 15.0
+) -> Dict[str, Any]:
+    """
+    Hook-First Trimming Engine:
+    Ensures every short opens on an immediate scroll-stopping hook rather than
+    slow filler words ('so', 'and then', 'uh', greetings). Snaps start_time forward
+    to the strongest opening sentence within the first 8s while preserving min_duration.
+    """
+    c_start = float(cand.get("start_time", 0.0))
+    c_end = float(cand.get("end_time", c_start + 15.0))
+    inside = [s for s in segments if float(s.get("end", 0)) > c_start and float(s.get("start", 0)) < c_end]
+
+    if len(inside) >= 2:
+        first_text = str(inside[0].get("text", "")).strip().lower()
+        is_weak_start = any(first_text.startswith(w) for w in WEAK_OPENERS) or len(first_text.split()) <= 3
+
+        if is_weak_start:
+            for seg in inside[1:4]:
+                seg_start = float(seg.get("start", c_start))
+                if (seg_start - c_start) > 8.5 or (c_end - seg_start) < min_duration:
+                    break
+                seg_txt = str(seg.get("text", "")).strip()
+                seg_lower = seg_txt.lower()
+                strong = (
+                    any(seg_lower.startswith(h) for h in HOOK_STARTERS)
+                    or "?" in seg_txt
+                    or "!" in seg_txt
+                    or any(m in seg_lower for m in CLIMAX_MARKERS)
+                    or (len(seg_txt.split()) >= 5 and not any(seg_lower.startswith(w) for w in WEAK_OPENERS))
+                )
+                if strong:
+                    c_start = seg_start
+                    cand["start_time"] = round(c_start, 2)
+                    cand["duration"] = round(c_end - c_start, 2)
+                    break
+
+    # Populate exact spoken text from segments if missing or brief
+    matched_segs = [s for s in segments if float(s.get("end", 0)) > c_start and float(s.get("start", 0)) < c_end]
+    if matched_segs:
+        exact_text = " ".join(str(s.get("text", "")).strip() for s in matched_segs).strip()
+        if exact_text and len(exact_text) > len(str(cand.get("text", ""))):
+            cand["text"] = exact_text
+        if not cand.get("hook"):
+            first_hook = clean_title_from_text(str(matched_segs[0].get("text", "")))
+            cand["hook"] = first_hook
+
+    if cand.get("hook") and "Hook:" not in str(cand.get("reason", "")):
+        cand["reason"] = f"🎣 Hook: \"{cand['hook']}\" • {cand.get('reason', '')}".strip(" •")
+
+    return cand
+
+
 def clean_title_from_text(text: str) -> str:
     """
     Extracts a punchy 3-7 word title from a segment of text.
@@ -329,10 +389,10 @@ CRITICAL DURATION CONSTRAINTS:
 CONTENT & TIMELINE GUIDELINES:
 1. STRICT ZERO SCENE REPETITION: Every short MUST be 100% unique footage and speech. NO TWO CLIPS MAY OVERLAP OR REPEAT THE SAME SCENE, SENTENCE, OR TIMESTAMPS. If Clip 1 covers [0.0s - 150.0s], Clip 2 MUST be completely outside that range (e.g. [151.0s - 300.0s]).
 2. Timeline Distribution: When the recording is long (e.g., 30m, 1 hour, or 2hr 30m sermon), distribute the {target_count} clips across the entire sermon timeline (Opening Hook -> Theological Foundation -> Climax Revelation -> Deliverance/Prayer -> Closing Takeaway) without repeating any scenes.
-2. Strong Opening Hook: The first 3 to 5 seconds must grab instant curiosity, challenge, or emotional resonance.
-3. Complete Thought & Sentence Boundaries: Start cleanly at the beginning of a sentence and conclude on a clear resolution, punchline, or conviction. NEVER cut mid-sentence.
+2. Strong Opening Hook (MANDATORY): EVERY SINGLE CLIP MUST begin on an irresistible 3-to-5 second scroll-stopping hook (a provocative question, bold prophetic declaration, shocking truth, or emotional climax) that immediately grabs the audience. NEVER start a clip on filler words like "So", "And", "Um", or greetings.
+3. Complete Thought & Sentence Boundaries: Start cleanly at the beginning of the hook sentence and conclude on a clear resolution, punchline, or conviction. NEVER cut mid-sentence.
 4. Virality Score (75-99): Reflect hook intensity, emotional payoff, and watch-time retention.
-5. Catchy Title: 3 to 7 words with high click-through appeal.
+5. Catchy Title & Hook: 3 to 7 words with high click-through appeal.
 
 Transcript:
 {transcript_text}
@@ -341,11 +401,12 @@ Return strictly a valid JSON array:
 [
   {{
     "title": "Punchy Viral Title Here",
+    "hook": "The exact 4-8 word attention-grabbing opening hook",
     "start_time": 0.0,
     "end_time": {round(max_duration, 1)},
     "score": 96,
-    "reason": "Why this specific moment grabs immediate retention and delivers a complete message",
-    "text": "Exact spoken text in this range"
+    "reason": "Why this opening hook grabs immediate retention and delivers a complete message",
+    "text": "Brief 1-sentence summary"
   }}
 ]
 """
@@ -357,7 +418,8 @@ Return strictly a valid JSON array:
         ],
         "generationConfig": {
             "responseMimeType": "application/json",
-            "temperature": 0.35
+            "temperature": 0.35,
+            "maxOutputTokens": 8192
         }
     }
 
@@ -381,7 +443,7 @@ Return strictly a valid JSON array:
     for model_name in ordered_models:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key.strip()}"
         try:
-            response = requests.post(url, headers=headers, json=payload, timeout=30)
+            response = requests.post(url, headers=headers, json=payload, timeout=90)
             if response.status_code != 200:
                 logger.warning(f"Gemini model {model_name} returned status {response.status_code}: {response.text}")
                 continue
@@ -397,9 +459,10 @@ Return strictly a valid JSON array:
             for i, item in enumerate(parsed):
                 start = float(item.get("start_time", 0.0))
                 end = float(item.get("end_time", start + 15.0))
-                formatted.append({
+                cand = {
                     "id": f"gemini_pro_{i}",
                     "title": item.get("title", f"Highlight {i+1}"),
+                    "hook": item.get("hook", ""),
                     "start_time": round(start, 2),
                     "end_time": round(end, 2),
                     "duration": round(end - start, 2),
@@ -407,7 +470,8 @@ Return strictly a valid JSON array:
                     "reason": item.get("reason", f"Curated by Gemini ({model_name}) for peak viral retention"),
                     "text": item.get("text", ""),
                     "method": f"gemini_{model_name}"
-                })
+                }
+                formatted.append(snap_to_hook_start(cand, segments, min_duration=min_duration))
             return formatted
 
         except Exception as e:
@@ -502,11 +566,11 @@ def extract_video_highlights(
                         overlap = True
                         break
                 if not overlap:
-                    clean_ai.append(r)
+                    clean_ai.append(snap_to_hook_start(r, transcript.get("segments", []), min_duration=min_duration))
             clean_ai.sort(key=lambda x: x["start_time"])
             return clean_ai
 
-    return detect_highlights_rule_based(
+    rule_only = detect_highlights_rule_based(
         transcript,
         min_duration=min_duration,
         max_duration=max_duration,
@@ -514,3 +578,5 @@ def extract_video_highlights(
         lab_mode=lab_mode,
         timeline_strategy=timeline_strategy
     )
+    segs = transcript.get("segments", [])
+    return [snap_to_hook_start(r, segs, min_duration=min_duration) for r in rule_only]

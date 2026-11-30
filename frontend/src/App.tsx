@@ -4329,11 +4329,22 @@ export default function App() {
                             type="number"
                             min={1}
                             max={50}
-                            value={clipCount}
+                            value={clipCount || ''}
                             onChange={(e) => {
-                              const val = parseInt(e.target.value) || 1
-                              setClipCount(Math.max(1, Math.min(50, val)))
-                              setIsCustomClipCount(true)
+                              const raw = e.target.value
+                              if (raw === '') {
+                                setClipCount(0)
+                                setIsCustomClipCount(true)
+                                return
+                              }
+                              const val = parseInt(raw, 10)
+                              if (!isNaN(val)) {
+                                setClipCount(Math.min(50, Math.max(0, val)))
+                                setIsCustomClipCount(true)
+                              }
+                            }}
+                            onBlur={() => {
+                              if (clipCount < 1) setClipCount(1)
                             }}
                             className="w-16 bg-[#14141d] border border-purple-500/50 rounded-lg px-2 py-1 text-xs text-center font-bold text-purple-200 font-mono focus:outline-none focus:border-purple-400"
                             placeholder="Qty"

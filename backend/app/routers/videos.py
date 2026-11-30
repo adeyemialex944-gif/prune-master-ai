@@ -1675,29 +1675,38 @@ def analyze_video_moments(
 
     t_file = Path(video.transcript_path) if video.transcript_path else (TRANSCRIPTS_DIR / f"{video.id}_transcript.json")
 
-    # If transcript already exists on disk, we can extract highlights instantaneously
+    # If transcript already exists on disk, validate it covers the video duration before using it
     if t_file.exists():
         with open(t_file, "r", encoding="utf-8") as f:
             tdata = json.load(f)
-        user_gemini_key = (video.user.gemini_api_key if video.user and video.user.gemini_api_key else None) or os.environ.get("GEMINI_API_KEY")
-        preferred_model = (video.user.gemini_model if video.user and video.user.gemini_model else None) or os.environ.get("GEMINI_MODEL") or "gemini-flash-lite-latest"
+        t_dur = float(tdata.get("duration", 0.0) or 0.0)
+        v_dur = float(video.duration_seconds or 0.0)
+        if v_dur > 30.0 and t_dur < (v_dur * 0.20):
+            logger.warning(f"Cached transcript {t_file} is truncated ({t_dur:.1f}s vs video {v_dur:.1f}s). Re-transcribing.")
+            try:
+                t_file.unlink()
+            except Exception:
+                pass
+        else:
+            user_gemini_key = (video.user.gemini_api_key if video.user and video.user.gemini_api_key else None) or os.environ.get("GEMINI_API_KEY")
+            preferred_model = (video.user.gemini_model if video.user and video.user.gemini_model else None) or os.environ.get("GEMINI_MODEL") or "gemini-flash-lite-latest"
 
-        highlights = extract_video_highlights(
-            tdata,
-            api_key=user_gemini_key,
-            min_duration=req.min_duration or 15.0,
-            max_duration=req.max_duration or 60.0,
-            target_count=req.clip_count or 5,
-            lab_mode=req.lab_mode or "sermon",
-            timeline_strategy=req.timeline_strategy or "timeline_balanced",
-            preferred_model=preferred_model
-        )
-        return {
-            "status": "completed",
-            "progress": 100,
-            "highlights": highlights,
-            "total": len(highlights)
-        }
+            highlights = extract_video_highlights(
+                tdata,
+                api_key=user_gemini_key,
+                min_duration=req.min_duration or 15.0,
+                max_duration=req.max_duration or 60.0,
+                target_count=req.clip_count or 5,
+                lab_mode=req.lab_mode or "sermon",
+                timeline_strategy=req.timeline_strategy or "timeline_balanced",
+                preferred_model=preferred_model
+            )
+            return {
+                "status": "completed",
+                "progress": 100,
+                "highlights": highlights,
+                "total": len(highlights)
+            }
 
     # If transcript does not exist yet, launch the background analysis worker
     job_id = f"job_analyze_{uuid.uuid4().hex[:12]}"
