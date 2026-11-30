@@ -48,6 +48,15 @@ CLIMAX_MARKERS = (
     "this changed my life", "i dare you", "the turning point"
 )
 
+# High-virality, shareable statement & quotable soundbite markers
+VIRAL_STATEMENT_MARKERS = (
+    "hear me", "listen carefully", "don't ever", "never let", "stop doing", "the truth is",
+    "nobody talks about", "most people don't", "everyone needs", "you cannot", "if you want",
+    "the moment you", "god is not", "the devil", "your destiny", "your future",
+    "i prophesy", "i declare", "i decree", "somebody here", "let me show you",
+    "the reason why", "this is the problem", "wake up", "pay attention to", "watch this"
+)
+
 def format_time_label(seconds: float) -> str:
     """
     Formats seconds into clean timeline format: MM:SS or H:MM:SS
@@ -209,6 +218,10 @@ def detect_highlights_rule_based(
             has_question = "?" in full_text
             question_bonus = 10 if has_question else 0
 
+            # 7. Viral Statement / Quotable Soundbite Bonus
+            viral_hits = sum(1 for v in VIRAL_STATEMENT_MARKERS if v in text_lower)
+            viral_statement_bonus = min(22, viral_hits * 11)
+
             # Total Composite Score
             final_score = int(
                 (cadence_score * 0.25) +
@@ -216,11 +229,14 @@ def detect_highlights_rule_based(
                 (boundary_bonus * 0.5) +
                 hook_bonus +
                 climax_bonus +
-                question_bonus
+                question_bonus +
+                viral_statement_bonus
             )
             final_score = min(99, max(55, final_score))
 
             reason_tags = []
+            if viral_hits > 0:
+                reason_tags.append("🔥 Viral statement & quotable soundbite")
             if has_hook:
                 reason_tags.append("High-retention opening hook")
             if has_climax:
@@ -386,13 +402,13 @@ CRITICAL DURATION CONSTRAINTS:
 - Every clip duration (end_time - start_time) MUST be between {int(min_duration)} and {int(max_duration)} seconds.
 - For longer limits (e.g. 2 min - 2.5 min / 120s - 150s), curate a complete, unbroken narrative arc or deep revelation that fills the target length naturally without padding.
 
-CONTENT & TIMELINE GUIDELINES:
-1. STRICT ZERO SCENE REPETITION: Every short MUST be 100% unique footage and speech. NO TWO CLIPS MAY OVERLAP OR REPEAT THE SAME SCENE, SENTENCE, OR TIMESTAMPS. If Clip 1 covers [0.0s - 150.0s], Clip 2 MUST be completely outside that range (e.g. [151.0s - 300.0s]).
-2. Timeline Distribution: When the recording is long (e.g., 30m, 1 hour, or 2hr 30m sermon), distribute the {target_count} clips across the entire sermon timeline (Opening Hook -> Theological Foundation -> Climax Revelation -> Deliverance/Prayer -> Closing Takeaway) without repeating any scenes.
-2. Strong Opening Hook (MANDATORY): EVERY SINGLE CLIP MUST begin on an irresistible 3-to-5 second scroll-stopping hook (a provocative question, bold prophetic declaration, shocking truth, or emotional climax) that immediately grabs the audience. NEVER start a clip on filler words like "So", "And", "Um", or greetings.
-3. Complete Thought & Sentence Boundaries: Start cleanly at the beginning of the hook sentence and conclude on a clear resolution, punchline, or conviction. NEVER cut mid-sentence.
-4. Virality Score (75-99): Reflect hook intensity, emotional payoff, and watch-time retention.
-5. Catchy Title & Hook: 3 to 7 words with high click-through appeal.
+CONTENT & VIRALITY GUIDELINES:
+1. HUNT FOR VIRAL STATEMENT SECTIONS: Prioritize the most explosive, quotable, shareable, repost-worthy statement sections anywhere in the video (bold declarations, hard truths, prophetic convictions, emotional climaxes, "mic-drop" moments, and life-changing insights that make viewers comment and share on TikTok/Reels/Shorts). Skip boring announcements, greetings, or filler.
+2. STRICT ZERO SCENE REPETITION: Every short MUST be 100% unique footage and speech. NO TWO CLIPS MAY OVERLAP OR REPEAT THE SAME SCENE, SENTENCE, OR TIMESTAMPS. If Clip 1 covers [0.0s - 150.0s], Clip 2 MUST be completely outside that range (e.g. [151.0s - 300.0s]).
+3. Strong Opening Hook (MANDATORY): EVERY SINGLE CLIP MUST begin on an irresistible 3-to-5 second scroll-stopping hook (a provocative question, bold prophetic declaration, shocking truth, or emotional climax) that immediately grabs the audience. NEVER start a clip on filler words like "So", "And", "Um", or greetings.
+4. Complete Thought & Sentence Boundaries: Start cleanly at the beginning of the hook sentence and conclude on a clear resolution, punchline, or conviction. NEVER cut mid-sentence.
+5. Virality Score (75-99): Reflect hook intensity, shareability, emotional payoff, and watch-time retention.
+6. Catchy Title & Hook: 3 to 7 words with high click-through appeal.
 
 Transcript:
 {transcript_text}

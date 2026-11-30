@@ -286,7 +286,7 @@ export default function App() {
   const [aspectRatio, setAspectRatio] = useState<'9:16' | '16:9'>('9:16')
   const [burnCaptions, setBurnCaptions] = useState<boolean>(true)
   const [captionStyle, setCaptionStyle] = useState<string>('word_red')
-  const [timelineStrategy, setTimelineStrategy] = useState<'timeline_balanced' | 'top_peaks'>('timeline_balanced')
+  const [timelineStrategy, setTimelineStrategy] = useState<'timeline_balanced' | 'top_peaks'>('top_peaks')
   // Authentication & Multi-User State
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null)
   const [authToken, setAuthToken] = useState<string>(() => (localStorage.getItem('prune_master_token') || localStorage.getItem('clipmaster_token')) || '')
