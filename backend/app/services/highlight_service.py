@@ -677,7 +677,7 @@ def find_best_internal_hook(
                     "score": round(score, 1)
                 }
 
-    # Only prepend if the internal moment is genuinely strong
-    if best_hook and best_score >= 22.0:
+    # Only prepend if the internal moment has meaningful viral/keyword energy
+    if best_hook and best_score >= 10.0:
         return best_hook
     return None
