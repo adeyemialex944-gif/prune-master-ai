@@ -65,7 +65,6 @@ import {
 } from 'lucide-react'
 
 // Dynamically code-split heavy studio components for 3x faster initial page load
-const CapCutEditor = React.lazy(() => import('./components/CapCutEditor').then(m => ({ default: m.CapCutEditor })))
 const ShowcaseTestimonials = React.lazy(() => import('./components/ShowcaseTestimonials').then(m => ({ default: m.ShowcaseTestimonials })))
 import {
   YouTubeIcon,
@@ -261,7 +260,7 @@ function formatBytes(bytes: number): string {
   return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i]
 }
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'mine' | 'autonomous' | 'editor' | 'clips' | 'showcase' | 'videos' | 'settings' | 'director'>('mine')
+  const [activeTab, setActiveTab] = useState<'mine' | 'autonomous' | 'clips' | 'showcase' | 'videos' | 'settings' | 'director'>('mine')
   const [editorClip, setEditorClip] = useState<ClipItem | null>(null)
   const [showPassword, setShowPassword] = useState<boolean>(false)
   const [showRegPassword, setShowRegPassword] = useState<boolean>(false)
@@ -1328,7 +1327,7 @@ export default function App() {
       setProfileGeminiKey(savedGeminiKey)
     }
     setIsBackendOnline(false)
-    setActiveTab('editor')
+    setActiveTab('mine')
     setIsAuthModalOpen(false)
     setAuthError(null)
   }
@@ -1345,7 +1344,7 @@ export default function App() {
           const cachedUser = JSON.parse(cachedUserStr)
           setCurrentUser(cachedUser)
           setIsCheckingAuth(false)
-          setActiveTab('editor')
+          setActiveTab('mine')
           return
         } catch (_) {}
       }
@@ -1872,7 +1871,7 @@ export default function App() {
       isDeviceStored: true
     }
     setEditorClip(newClip)
-    setActiveTab('editor')
+    setActiveTab('mine')
   }
 
   const startMiningPipeline = async (videoId: number) => {
@@ -2349,7 +2348,7 @@ export default function App() {
         rawBlob: selectedFile,
         isDeviceStored: true
       })
-      setActiveTab('editor')
+      setActiveTab('mine')
       return
     }
 
@@ -3074,26 +3073,6 @@ export default function App() {
                 </span>
               )}
             </button>
-            {/* Master Editor Video Studio Space */}
-            <button
-              onClick={() => {
-                setActiveTab('editor')
-                setIsMobileMenuOpen(false)
-              }}
-              className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors ${
-                activeTab === 'editor'
-                  ? 'bg-purple-600/20 text-purple-300 border border-purple-500/40 shadow-sm'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-[#18181f]'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <Sliders className="h-4 w-4 text-purple-400" />
-                <span>🎬 Studio Space</span>
-              </div>
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-950 text-purple-300 border border-purple-800/50 font-bold font-mono">
-                Editor
-              </span>
-            </button>
             {/* Customer Showcase & Testimonials */}
             <button
               onClick={() => {
@@ -3327,7 +3306,6 @@ export default function App() {
             <h2 className="text-sm sm:text-base font-semibold text-zinc-100 capitalize truncate">
               {activeTab === 'autonomous' && '🤖 Autonomous Prompt-to-Publish Studio'}
               {activeTab === 'mine' && '🚀 Mine Clips Studio'}
-              {activeTab === 'editor' && '🎬 Master Video Editor Studio'}
               {activeTab === 'clips' && 'Mined 9:16 Shorts Gallery'}
               {activeTab === 'showcase' && '🌟 Creator Showcase & Viral Results'}
               {activeTab === 'videos' && 'Source Video Library'}
@@ -3379,27 +3357,6 @@ export default function App() {
                 </button>
               </div>
             )}
-
-            {/* Quick Import External Video to Studio Space */}
-            <input
-              type="file"
-              id="global-header-video-import"
-              accept="video/mp4,video/quicktime,video/webm,video/*"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0]
-                if (f) handleImportVideoToEditor(f)
-              }}
-            />
-            <label
-              htmlFor="global-header-video-import"
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white font-bold text-xs cursor-pointer shadow-md transition-all transform hover:scale-[1.02] shrink-0"
-              title="Import any video file from your computer or phone directly to edit"
-            >
-              <Upload className="h-3.5 w-3.5 text-yellow-300" />
-              <span className="hidden sm:inline">🎬 Import Outside Video</span>
-              <span className="sm:hidden">Import</span>
-            </label>
 
             {/* Quick Share Public Link for Director */}
             {currentUser?.role === 'director' && (
@@ -3823,13 +3780,10 @@ export default function App() {
                           <p className="text-xs font-bold text-white truncate">{c.title}</p>
                           <div className="flex items-center gap-1.5">
                             <button
-                              onClick={() => {
-                                setEditorClip(c)
-                                setActiveTab('editor')
-                              }}
+                              onClick={() => setSelectedPreviewClip(c)}
                               className="flex-1 py-1 rounded bg-purple-600 hover:bg-purple-500 text-white text-[10px] font-bold text-center transition-colors cursor-pointer"
                             >
-                              Edit in Studio
+                              Preview Short
                             </button>
                             <a
                               href={`/api/clips/${c.id}/download`}
@@ -3917,18 +3871,6 @@ export default function App() {
                         {videos.length}
                       </span>
                     )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditorClip(null)
-                      setActiveTab('editor')
-                    }}
-                    className="flex-1 min-w-[140px] flex items-center justify-center gap-2 py-2 px-3 rounded-lg text-xs font-bold transition-all bg-gradient-to-r from-purple-900/80 to-indigo-900/80 hover:from-purple-800 hover:to-indigo-800 text-purple-200 hover:text-white border border-purple-600/60 hover:border-purple-400 cursor-pointer shadow-md"
-                    title="Bring outside videos and edit directly without AI mining"
-                  >
-                    <Sliders className="h-3.5 w-3.5 text-yellow-300" />
-                    <span>🎬 Edit Outside Video</span>
                   </button>
                 </div>
                 {/* Input Mode 1: File Dropzone */}
@@ -5361,7 +5303,7 @@ export default function App() {
                                         caption_style: 'word_red',
                                         created_at: vid.created_at
                                       })
-                                      setActiveTab('editor')
+                                      setActiveTab('mine')
                                     }}
                                     className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-xl bg-gradient-to-r from-emerald-600 via-teal-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 text-white text-xs font-bold transition-all shadow-md cursor-pointer"
                                     title="Open in Studio Workspace to cut on your PC with 0 MB cloud usage"
@@ -5797,112 +5739,6 @@ export default function App() {
               )}
             </div>
           )}
-          {/* TAB: MASTER VIDEO EDITOR STUDIO */}
-          {activeTab === 'editor' && (
-            <div className="space-y-6">
-              {editorClip ? (
-                <React.Suspense fallback={
-                  <div className="p-16 rounded-2xl bg-[#11121d] border border-purple-900/40 text-center space-y-3">
-                    <Loader2 className="h-8 w-8 animate-spin text-purple-400 mx-auto" />
-                    <p className="text-sm font-semibold text-zinc-200">Launching Master Video Editor Studio...</p>
-                    <p className="text-xs text-zinc-500">Preparing multi-track timeline, playhead razor & outro engine</p>
-                  </div>
-                }>
-                  <CapCutEditor
-                    clip={editorClip}
-                    onClose={() => {
-                      setEditorClip(null)
-                    }}
-                    onClipUpdated={(updated) => {
-                      setClips(prev => prev.map(c => c.id === updated.id ? updated : c))
-                      setEditorClip(updated)
-                    }}
-                  />
-                </React.Suspense>
-              ) : (
-                <div className="max-w-3xl mx-auto space-y-6">
-                  {/* IMPORT EXTERNAL VIDEO DROPZONE */}
-                  <div className="p-8 sm:p-12 rounded-3xl bg-gradient-to-b from-[#141524] to-[#0e0f17] border-2 border-dashed border-purple-500/40 hover:border-purple-400 text-center space-y-4 shadow-2xl transition-all">
-                    <input
-                      type="file"
-                      id="editor-import-file-input"
-                      onChange={(e) => {
-                        const file = e.target.files?.[0]
-                        if (file) handleImportVideoToEditor(file)
-                      }}
-                      accept="video/mp4,video/quicktime,video/webm,video/*"
-                      className="hidden"
-                    />
-                    <div className="h-16 w-16 rounded-2xl bg-gradient-to-tr from-purple-600 via-indigo-600 to-pink-600 flex items-center justify-center text-white mx-auto shadow-xl transform hover:scale-105 transition-transform">
-                      <Upload className="h-8 w-8" />
-                    </div>
-                    <div>
-                      <h3 className="text-xl font-bold text-white">Import Any Video to Master Editor</h3>
-                      <p className="text-xs text-zinc-400 mt-1 max-w-md mx-auto">
-                        Drag and drop any external video (.mp4, .mov) from your phone or PC. Edit, cut sections with the moving playhead razor, add animated captions, and export directly — without needing CapCut!
-                      </p>
-                    </div>
-                    <div className="pt-2">
-                      <label
-                        htmlFor="editor-import-file-input"
-                        className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white text-xs font-bold transition-all shadow-lg cursor-pointer transform hover:scale-[1.02]"
-                      >
-                        <Upload className="h-4 w-4" />
-                        <span>Choose Video File from PC / Phone</span>
-                      </label>
-                    </div>
-                  </div>
-
-                  {/* OR PICK FROM EXISTING MINED SHORTS */}
-                  {clips.length > 0 && (
-                    <div className="p-6 rounded-2xl bg-[#12131f] border border-[#232538] space-y-3">
-                      <div className="flex items-center justify-between">
-                        <h4 className="text-sm font-semibold text-zinc-200">Or Open an Existing Mined Short:</h4>
-                        <button
-                          onClick={() => setActiveTab('clips')}
-                          className="text-xs text-purple-400 hover:text-purple-300 font-medium cursor-pointer"
-                        >
-                          View All ({clips.length}) &rarr;
-                        </button>
-                      </div>
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                        {clips.slice(0, 4).map(c => (
-                          <button
-                            key={c.id}
-                            onClick={() => {
-                              setEditorClip(c)
-                              setActiveTab('editor')
-                            }}
-                            className="p-2 rounded-xl bg-zinc-900/80 hover:bg-zinc-800 border border-zinc-800 hover:border-purple-500/50 text-left transition-all group cursor-pointer"
-                          >
-                            <div className="aspect-[9/16] max-h-28 bg-black rounded-lg overflow-hidden mb-2 relative flex items-center justify-center">
-                              {c.thumbnail_path ? (
-                                <img
-                                  src={c.thumbnail_path}
-                                  alt={c.title}
-                                  loading="lazy"
-                                  decoding="async"
-                                  className="w-full h-full object-cover"
-                                  onError={(e) => { (e.currentTarget as HTMLElement).style.display = 'none' }}
-                                />
-                              ) : (
-                                <FileVideo className="h-6 w-6 text-zinc-600" />
-                              )}
-                              <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
-                                <Scissors className="h-4 w-4 text-white" />
-                              </div>
-                            </div>
-                            <h5 className="text-[11px] font-medium text-zinc-200 truncate">{c.title}</h5>
-                            <span className="text-[10px] text-purple-400 font-mono">Edit Short &rarr;</span>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
           {/* TAB: CREATOR SHOWCASE & VIRAL TESTIMONIALS */}
           {activeTab === 'showcase' && (
             <React.Suspense fallback={
@@ -5913,10 +5749,7 @@ export default function App() {
             }>
               <ShowcaseTestimonials
                 clips={clips}
-                onOpenEditor={(c) => {
-                  setEditorClip(c)
-                  setActiveTab('editor')
-                }}
+                onOpenEditor={(c) => setSelectedPreviewClip(c)}
                 onPreviewClip={(c) => setSelectedPreviewClip(c)}
               />
             </React.Suspense>
@@ -8557,19 +8390,6 @@ export default function App() {
             </div>
           </div>
         </div>
-      )}
-      {/* Global Master Editor Modal if opened from another tab */}
-      {editorClip && activeTab !== 'editor' && (
-        <React.Suspense fallback={null}>
-          <CapCutEditor
-            clip={editorClip}
-            onClose={() => setEditorClip(null)}
-            onClipUpdated={(updated) => {
-              setClips(prev => prev.map(c => c.id === updated.id ? updated : c))
-              setEditorClip(updated)
-            }}
-          />
-        </React.Suspense>
       )}
     </div>
   )
