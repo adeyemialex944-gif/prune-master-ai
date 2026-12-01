@@ -1,6 +1,5 @@
 import logging
 import math
-import os
 from pathlib import Path
 from typing import Dict, Any, List, Tuple, Optional
 import cv2
@@ -8,48 +7,51 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-# Path to state-of-the-art YuNet ONNX face detection model
+# Path to YuNet ONNX deep neural face detection model
 _YUNET_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "face_detection_yunet_2023mar.onnx"
 
-# Fallback Haar cascades
+# Fallback Haar cascade
 _face_cascade = None
-_alt2_cascade = None
-_profile_cascade = None
-
 try:
     if hasattr(cv2, 'data') and hasattr(cv2.data, 'haarcascades'):
         _front_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-        _alt2_path = cv2.data.haarcascades + "haarcascade_frontalface_alt2.xml"
-        _prof_path = cv2.data.haarcascades + "haarcascade_profileface.xml"
-        
         _face_cascade = cv2.CascadeClassifier(_front_path)
-        _alt2_cascade = cv2.CascadeClassifier(_alt2_path)
-        _profile_cascade = cv2.CascadeClassifier(_prof_path)
     elif hasattr(cv2, 'CascadeClassifier'):
         _face_cascade = cv2.CascadeClassifier()
 except Exception as e:
-    logger.warning(f"Could not load Haar cascade classifiers: {e}")
+    logger.warning(f"Could not load Haar cascade classifier: {e}")
     _face_cascade = None
 
 
 def _get_yunet_detector(w: int, h: int) -> Optional[Any]:
-    """Initialize or configure YuNet neural face detector for input dimensions."""
+    """Initialize YuNet neural face detector for given scan dimensions."""
     if not _YUNET_PATH.exists() or not hasattr(cv2, 'FaceDetectorYN'):
         return None
     try:
-        # Confidence threshold: 0.58, NMS threshold: 0.30, top_k: 50
-        detector = cv2.FaceDetectorYN.create(
+        return cv2.FaceDetectorYN.create(
             str(_YUNET_PATH),
             "",
             (w, h),
-            score_threshold=0.58,
+            score_threshold=0.60,
             nms_threshold=0.30,
-            top_k=50
+            top_k=40
         )
-        return detector
     except Exception as err:
         logger.warning(f"Failed to initialize YuNet detector: {err}")
         return None
+
+
+def _median_smooth_xs(values: List[int], window: int = 5) -> List[int]:
+    """Apply a temporal median filter to eliminate single-frame outlier jumps."""
+    if len(values) < 3:
+        return list(values)
+    half = window // 2
+    out = []
+    for i in range(len(values)):
+        lo = max(0, i - half)
+        hi = min(len(values), i + half + 1)
+        out.append(int(np.median(values[lo:hi])))
+    return out
 
 
 def analyze_speaker_face_tracking(
@@ -63,18 +65,18 @@ def analyze_speaker_face_tracking(
     framing_mode: str = "smart_face"
 ) -> Dict[str, Any]:
     """
-    CinemaTrack 2.0: Professional AI Steadicam & Active Speaker Framing Engine.
-    
-    Specifically engineered for Sermons, Speeches, Pulpits, and Two-Person Dialogues:
-    1. YuNet Deep Neural Detection: Replaces noisy Haar cascades with sub-millisecond
-       deep learning detection that handles stage lighting, profiles, and head turns.
-    2. Pulpit Deadzone (Hysteresis): Rock-solid camera stability. If the speaker is
-       within the 40% center deadzone, the camera NEVER twitches or dangles.
-    3. Cinematic Cosine S-Curve Easing: When the speaker moves across the stage,
-       the camera glides with a slow, graceful 2.5-second pan instead of abrupt jerking.
-    4. Two-Speaker Cut-Switch: For podcast/interview dialogues, switches cleanly to the
-       active speaker with television broadcast cuts (0.2s) instead of dangling between them.
-    5. Anti-Audience Stage Filtering: Rejects seated church audience and ceiling lights.
+    CinemaTrack 3.0: Broadcast-Grade Sermon & Active Speaker Steadicam Engine.
+
+    Key protections against dangling / jumping / false background locks:
+    1. Dominant Speaker Filtering: Rejects background choir, congregation, and small
+       screen faces (< 50% of the main speaker's face height).
+    2. Strict Dialogue Verification: Only enters Two-Speaker mode when TWO comparably
+       sized faces (>= 65% height ratio) BOTH have active speaking mouth motion.
+       Solo sermons with background people ALWAYS stay locked on the preacher.
+    3. Temporal Median Outlier Rejection: Eliminates single-frame false jumps to the
+       far left/right before computing any camera movement.
+    4. Pulpit Deadzone + Cool-Down: Camera holds steady during normal gestures and
+       enforces a full 3.0s hold AFTER a 2.5s cosine S-curve pan completes.
     """
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
@@ -85,7 +87,6 @@ def analyze_speaker_face_tracking(
     orig_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-    # Calculate 9:16 crop box in source dimensions
     crop_h = orig_h
     crop_w = int(orig_h * 9 / 16)
     if crop_w % 2 != 0:
@@ -96,7 +97,6 @@ def analyze_speaker_face_tracking(
     if fallback_center_x % 2 != 0:
         fallback_center_x -= 1
 
-    # If video is already vertical or narrower than 9:16
     if orig_w <= crop_w:
         cap.release()
         return {
@@ -113,7 +113,6 @@ def analyze_speaker_face_tracking(
             "filter_crop": f"scale={target_w}:{target_h}:flags=lanczos+accurate_rnd"
         }
 
-    # Manual override if user explicitly set a static crop in editor
     if crop_x_percent is not None and framing_mode in ("crop", "manual"):
         cap.release()
         pct = max(0.0, min(100.0, float(crop_x_percent)))
@@ -122,7 +121,6 @@ def analyze_speaker_face_tracking(
             user_crop_x -= 1
         user_crop_x = max(0, min(max_x, user_crop_x))
         speaker_cx = user_crop_x + (crop_w // 2)
-        logger.info(f"Using manual user-specified framing: {pct}% -> crop_x={user_crop_x}px")
         return {
             "mode": "manual_framing",
             "orig_w": orig_w,
@@ -142,7 +140,6 @@ def analyze_speaker_face_tracking(
     num_samples = int(duration / eff_interval) + 1
     sample_times = [min(end_time, start_time + i * eff_interval) for i in range(num_samples)]
 
-    # Downscale for high-speed neural and optical flow analysis
     scan_w = min(1280, orig_w)
     scale_factor = scan_w / float(orig_w)
     scan_h = int(orig_h * scale_factor)
@@ -165,7 +162,6 @@ def analyze_speaker_face_tracking(
             small_bgr = cv2.resize(frame, (scan_w, scan_h), interpolation=cv2.INTER_AREA)
             small_gray = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
 
-            # Sample secondary frame 0.12s later for mouth & optical motion tracking
             t2 = min(end_time, t + 0.12)
             frame_num2 = int(t2 * total_fps)
             cap.set(cv2.CAP_PROP_POS_FRAMES, frame_num2)
@@ -176,10 +172,9 @@ def analyze_speaker_face_tracking(
             else:
                 small_gray2 = small_gray
 
-            # Compute optical motion centroid
+            # Optical motion centroid backup (excluding bottom 32% audience)
             frame_diff = cv2.absdiff(small_gray, small_gray2)
             _, diff_thresh = cv2.threshold(frame_diff, 18, 255, cv2.THRESH_BINARY)
-            # Mask out church audience in bottom 32%
             diff_thresh[int(scan_h * 0.68):, :] = 0
             m = cv2.moments(diff_thresh)
             if m["m00"] > 100:
@@ -188,7 +183,6 @@ def analyze_speaker_face_tracking(
 
             raw_faces: List[Tuple[int, int, int, int, float, str]] = []
 
-            # 1. State-of-the-Art YuNet Neural Face Detector
             if yunet is not None:
                 try:
                     yunet.setInputSize((scan_w, scan_h))
@@ -197,12 +191,11 @@ def analyze_speaker_face_tracking(
                         for det in y_detections:
                             fx, fy, fw, fh = det[0:4].astype(int)
                             conf = float(det[-1])
-                            if conf >= 0.55:
+                            if conf >= 0.58:
                                 raw_faces.append((fx, fy, fw, fh, conf, "yunet"))
                 except Exception as y_err:
                     logger.debug(f"YuNet scan error: {y_err}")
 
-            # 2. Haar Cascade fallback if YuNet is not available or missed
             if not raw_faces and _face_cascade is not None:
                 eq_small = clahe.apply(small_gray)
                 f1 = _face_cascade.detectMultiScale(
@@ -221,17 +214,13 @@ def analyze_speaker_face_tracking(
                 orig_face_w = int(fw / scale_factor)
                 orig_face_h = int(fh / scale_factor)
 
-                # Filter out seated congregation / church pews / audience in lower 32%
-                if orig_face_cy > (orig_h * 0.68):
+                # Reject congregation (bottom 32%) and extreme top/edge logos
+                if orig_face_cy > (orig_h * 0.68) or orig_face_cy < (orig_h * 0.06):
                     continue
-                # Filter out extreme top 5% (chandeliers, stage lighting, logos)
-                if orig_face_cy < (orig_h * 0.05):
-                    continue
-                # Filter out tiny distant heads
                 if orig_face_h < (orig_h * 0.05):
                     continue
 
-                # Measure mouth motion energy in bottom half of the face
+                # Mouth motion energy
                 mouth_y1 = min(scan_h - 1, fy + int(fh * 0.55))
                 mouth_y2 = min(scan_h, fy + fh)
                 mouth_x1 = max(0, fx + int(fw * 0.20))
@@ -242,16 +231,15 @@ def analyze_speaker_face_tracking(
                     m1 = small_gray[mouth_y1:mouth_y2, mouth_x1:mouth_x2]
                     m2 = small_gray2[mouth_y1:mouth_y2, mouth_x1:mouth_x2]
                     if m1.shape == m2.shape and m1.size > 0:
-                        diff = cv2.absdiff(m1, m2)
-                        motion_energy = float(np.mean(diff))
+                        motion_energy = float(np.mean(cv2.absdiff(m1, m2)))
 
-                # Pulpit standing speaker vertical height factor (sweet spot: 20% to 50% from top)
-                vert_dist = abs(orig_face_cy - (orig_h * 0.35)) / (orig_h * 0.35)
-                vert_factor = max(0.4, 1.2 - vert_dist)
-
-                # Composite score: confidence + mouth movement + face area
+                # Favor center-stage speaker height (18%-52% from top) and horizontal center
+                vert_factor = max(0.35, 1.2 - abs(orig_face_cy - (orig_h * 0.34)) / (orig_h * 0.34))
+                horiz_centrality = max(0.5, 1.15 - abs(orig_face_cx - (orig_w * 0.5)) / (orig_w * 0.6))
                 area_ratio = (fw * fh) / float(scan_w * scan_h)
-                score = (conf * 10.0) + (motion_energy * 2.5) + (area_ratio * 40.0 * vert_factor)
+
+                # Prioritize face size (main speaker is foreground) + mouth movement + centrality
+                score = (area_ratio * 120.0 * vert_factor * horiz_centrality) + (motion_energy * 2.0) + (conf * 6.0)
 
                 frame_faces.append({
                     "center_x": orig_face_cx,
@@ -264,17 +252,21 @@ def analyze_speaker_face_tracking(
                     "model": model_name
                 })
 
+            # Keep only faces that are at least 50% the height of the largest face in this frame
+            # (eliminates distant choir singers, audience heads, and background monitors)
             if frame_faces:
-                observations.append({
-                    "rel_t": rel_t,
-                    "faces": frame_faces
-                })
+                max_h = max(f["h"] for f in frame_faces)
+                foreground_faces = [f for f in frame_faces if f["h"] >= max_h * 0.50]
+                if foreground_faces:
+                    observations.append({
+                        "rel_t": rel_t,
+                        "faces": foreground_faces
+                    })
     except Exception as e:
         logger.error(f"Error during speaker face tracking scan: {e}")
     finally:
         cap.release()
 
-    # Fallback if no faces detected
     if not observations:
         if motion_centers:
             median_motion_x = int(np.median(motion_centers))
@@ -282,7 +274,6 @@ def analyze_speaker_face_tracking(
             if ideal_crop_x % 2 != 0:
                 ideal_crop_x -= 1
             computed_percent = round((ideal_crop_x / max(1, max_x)) * 100.0, 1)
-            logger.info(f"CinemaTrack: using optical motion centroid @ X={median_motion_x} (crop_x={ideal_crop_x}).")
             return {
                 "mode": "motion_center",
                 "orig_w": orig_w,
@@ -297,7 +288,6 @@ def analyze_speaker_face_tracking(
                 "filter_crop": f"crop={crop_w}:{crop_h}:{ideal_crop_x}:0,scale={target_w}:{target_h}:flags=lanczos+accurate_rnd"
             }
 
-        logger.info("CinemaTrack: no faces detected. Using standard center crop.")
         return {
             "mode": "standard_center",
             "orig_w": orig_w,
@@ -313,40 +303,43 @@ def analyze_speaker_face_tracking(
         }
 
     # -------------------------------------------------------------------------
-    # Scene Classification: Dialogue / Podcast (Two Speakers) vs. Sermon (Solo Speaker)
+    # Strict Two-Speaker Dialogue Verification (Only for true 2-person interviews)
     # -------------------------------------------------------------------------
-    # A true 2-speaker dialogue requires:
-    # 1. At least 40% of frames have 2+ distinct faces SIMULTANEOUSLY in the frame.
-    # 2. Both face clusters are separated by at least 22% of the screen width.
-    # 3. Both speakers have active speaking mouth motion turns.
-    # Otherwise, it is a single speaker (sermon/solo host) pacing or standing on stage.
     multi_face_frames = [obs for obs in observations if len(obs["faces"]) >= 2]
     is_two_speaker_scene = False
     speaker_candidates: List[int] = []
 
-    if len(multi_face_frames) >= max(3, int(len(observations) * 0.40)):
-        left_xs = []
-        right_xs = []
+    if len(multi_face_frames) >= max(4, int(len(observations) * 0.55)):
+        left_xs, right_xs = [], []
+        left_active, right_active = 0, 0
+        comparable_count = 0
+
         for obs in multi_face_frames:
             sorted_by_x = sorted(obs["faces"], key=lambda f: f["center_x"])
-            left_xs.append(sorted_by_x[0]["center_x"])
-            right_xs.append(sorted_by_x[-1]["center_x"])
+            f_left = sorted_by_x[0]
+            f_right = sorted_by_x[-1]
+            # Both speakers must be comparable foreground size (>= 65% height ratio)
+            min_h = min(f_left["h"], f_right["h"])
+            max_h = max(f_left["h"], f_right["h"])
+            if max_h > 0 and (min_h / max_h) >= 0.65:
+                comparable_count += 1
+                left_xs.append(f_left["center_x"])
+                right_xs.append(f_right["center_x"])
+                if f_left["mouth_motion"] > f_right["mouth_motion"] * 1.4 and f_left["mouth_motion"] > 2.5:
+                    left_active += 1
+                elif f_right["mouth_motion"] > f_left["mouth_motion"] * 1.4 and f_right["mouth_motion"] > 2.5:
+                    right_active += 1
 
-        median_left = int(np.median(left_xs))
-        median_right = int(np.median(right_xs))
-        separation = median_right - median_left
+        if comparable_count >= max(4, int(len(observations) * 0.50)) and left_active >= 2 and right_active >= 2:
+            median_left = int(np.median(left_xs))
+            median_right = int(np.median(right_xs))
+            if (median_right - median_left) >= (orig_w * 0.25):
+                is_two_speaker_scene = True
+                speaker_candidates = [median_left, median_right]
+                logger.info(
+                    f"CinemaTrack 3.0: Verified Two-Speaker Dialogue @ X={median_left} & X={median_right}."
+                )
 
-        if separation >= (orig_w * 0.22):
-            is_two_speaker_scene = True
-            speaker_candidates = [median_left, median_right]
-            logger.info(
-                f"CinemaTrack: Verified Two-Speaker Scene detected! "
-                f"Speaker A @ X={median_left}, Speaker B @ X={median_right} (separation: {separation}px)."
-            )
-
-    # -------------------------------------------------------------------------
-    # Helper: Build FFmpeg Crop Expression with Smooth S-Curve Cosine Easing
-    # -------------------------------------------------------------------------
     def build_crop_expr(timeline: List[Dict[str, Any]], default_x: int) -> str:
         if not timeline:
             return str(default_x)
@@ -356,32 +349,47 @@ def analyze_speaker_face_tracking(
         expr = str(timeline[-1]["x"])
         for seg in reversed(timeline[:-1]):
             p_start = seg["t_end"]
-            p_dur = seg.get("pan_duration", 2.4)
+            p_dur = seg.get("pan_duration", 2.5)
             p_end = p_start + p_dur
             x_val = seg["x"]
             x_next = seg.get("next_x", x_val)
-            # Professional Cosine S-curve easing: 0.5 * (1 - cos(PI * (t - p_start) / p_dur))
             pan_calc = f"({x_val}+({x_next}-{x_val})*(0.5*(1-cos(3.14159265*(t-{p_start:.2f})/{p_dur:.2f}))))"
             expr = f"if(lt(t,{p_start:.2f}),{x_val},if(lt(t,{p_end:.2f}),{pan_calc},{expr}))"
         return expr
 
     # -------------------------------------------------------------------------
-    # 1. SERMON / SOLO SPEAKER MODE: Pulpit Steadicam Algorithm
+    # 1. SERMON / SOLO SPEAKER MODE: Temporal-Smoothed Pulpit Steadicam
     # -------------------------------------------------------------------------
     if not is_two_speaker_scene:
-        # Extract the primary speaker's centroid across every frame
-        keyframe_obs = []
+        # First pass: compute dominant speaker anchor across all observations
+        raw_best_xs = [max(obs["faces"], key=lambda f: f["score"])["center_x"] for obs in observations]
+        anchor_x = int(np.median(raw_best_xs))
+
+        # Second pass: track nearest foreground face to temporal trajectory (prevents background jumps)
+        tracked_xs: List[int] = []
+        prev_x = anchor_x
         for obs in observations:
-            primary_face = max(obs["faces"], key=lambda f: f.get("score", 0.0))
-            fcx = primary_face["center_x"]
+            # Prefer a face close to the ongoing trajectory unless another face has overwhelming score
+            best_f = min(
+                obs["faces"],
+                key=lambda f: abs(f["center_x"] - prev_x) - (f["score"] * 4.0)
+            )
+            prev_x = best_f["center_x"]
+            tracked_xs.append(prev_x)
+
+        # Temporal median smoothing (5-point window) wipes out single-frame outlier jumps
+        smooth_face_xs = _median_smooth_xs(tracked_xs, window=5)
+
+        keyframe_obs = []
+        for idx, obs in enumerate(observations):
+            fcx = smooth_face_xs[idx]
             cx = max(0, min(max_x, fcx - (crop_w // 2)))
             if cx % 2 != 0:
                 cx -= 1
             keyframe_obs.append({
                 "rel_t": obs["rel_t"],
                 "face_x": fcx,
-                "crop_x": cx,
-                "score": primary_face.get("score", 0.0)
+                "crop_x": cx
             })
 
         all_face_xs = [k["face_x"] for k in keyframe_obs]
@@ -389,20 +397,15 @@ def analyze_speaker_face_tracking(
         ideal_crop_x = max(0, min(max_x, overall_median_speaker_x - (crop_w // 2)))
         if ideal_crop_x % 2 != 0:
             ideal_crop_x -= 1
-
         computed_percent = round((ideal_crop_x / max(1, max_x)) * 100.0, 1)
 
-        # Measure the total spread of speaker movement across the stage
         spread_x = max(all_face_xs) - min(all_face_xs) if all_face_xs else 0
 
-        # Case A: Pulpit Lock (Speaker stays within 12% of screen width)
-        # Preachers at the pulpit gesture and turn their heads, but stay relatively stationary.
-        # DO NOT MOVE THE CAMERA! Hold a rock-solid, tripod-steady broadcast shot.
-        if spread_x <= (orig_w * 0.12) or len(keyframe_obs) < 4:
+        # Pulpit Lock: if speaker stays within 15% of frame width, hold rock-solid tripod shot
+        if spread_x <= (orig_w * 0.15) or len(keyframe_obs) < 4:
             filter_expr = f"crop={crop_w}:{crop_h}:{ideal_crop_x}:0,scale={target_w}:{target_h}:flags=lanczos+accurate_rnd"
             logger.info(
-                f"CinemaTrack Pulpit Lock: Rock-solid steady center at X={overall_median_speaker_x} "
-                f"(crop_x={ideal_crop_x}, spread={spread_x}px <= 12% threshold)."
+                f"CinemaTrack 3.0 Pulpit Lock: Steady center at X={overall_median_speaker_x} (crop_x={ideal_crop_x}, spread={spread_x}px)."
             )
             return {
                 "mode": "pulpit_lock",
@@ -420,28 +423,24 @@ def analyze_speaker_face_tracking(
                 "filter_crop": filter_expr
             }
 
-        # Case B: Stage Pacing Preacher (Speaker walks across the pulpit/stage)
-        # Apply Adaptive Deadzone Hysteresis & Slow, Graceful 2.5s Cosine Glide.
-        # Deadzone: 40% of crop width around current camera center.
-        deadzone_half_w = int(crop_w * 0.20)
+        # Stage Pacing Steadicam: 50% comfort deadzone + 2.5s cosine pan + full 3.0s hold after pan ends
+        deadzone_half_w = int(crop_w * 0.25)
+        pan_dur = 2.5
+        min_hold_after_pan = 3.0
+
         curr_crop_x = keyframe_obs[0]["crop_x"]
         curr_center_x = curr_crop_x + (crop_w // 2)
-
         smoothed_timeline: List[Dict[str, Any]] = []
         seg_start = 0.0
-        min_dwell = 2.8  # Camera must hold at least 2.8 seconds before initiating another glide
+        last_pan_end = 0.0
 
         for i in range(1, len(keyframe_obs)):
             t = keyframe_obs[i]["rel_t"]
             face_x = keyframe_obs[i]["face_x"]
             target_crop_x = keyframe_obs[i]["crop_x"]
 
-            # Check if speaker walked outside the comfort deadzone
-            dist_from_camera_center = abs(face_x - curr_center_x)
-
-            if dist_from_camera_center > deadzone_half_w:
-                if (t - seg_start) >= min_dwell:
-                    # Speaker has moved significantly and enough time has elapsed
+            if abs(face_x - curr_center_x) > deadzone_half_w:
+                if (t - last_pan_end) >= min_hold_after_pan and abs(target_crop_x - curr_crop_x) > (orig_w * 0.06):
                     smoothed_timeline.append({
                         "t_start": seg_start,
                         "t_end": t,
@@ -449,7 +448,8 @@ def analyze_speaker_face_tracking(
                     })
                     curr_crop_x = target_crop_x
                     curr_center_x = curr_crop_x + (crop_w // 2)
-                    seg_start = t
+                    last_pan_end = t + pan_dur
+                    seg_start = last_pan_end
 
         smoothed_timeline.append({
             "t_start": seg_start,
@@ -457,8 +457,6 @@ def analyze_speaker_face_tracking(
             "x": curr_crop_x
         })
 
-        # Set slow, gentle 2.5-second pan duration with cosine easing
-        pan_dur = 2.5
         for i in range(len(smoothed_timeline) - 1):
             seg = smoothed_timeline[i]
             next_seg = smoothed_timeline[i + 1]
@@ -469,11 +467,9 @@ def analyze_speaker_face_tracking(
         dynamic_x_expr = build_crop_expr(smoothed_timeline, ideal_crop_x)
         filter_expr = f"crop={crop_w}:{crop_h}:'{dynamic_x_expr}':0,scale={target_w}:{target_h}:flags=lanczos+accurate_rnd"
 
-        # Generate smooth sampled keyframe crops for frontend preview
         sampled_keyframe_crops = []
         for k in keyframe_obs:
             t = k["rel_t"]
-            # Compute interpolated crop_x for this timestamp
             interp_x = curr_crop_x
             for seg in smoothed_timeline:
                 if seg["t_start"] <= t <= seg["t_end"]:
@@ -491,8 +487,7 @@ def analyze_speaker_face_tracking(
             })
 
         logger.info(
-            f"CinemaTrack Steadicam: Gentle 2.5s cosine glide across {len(smoothed_timeline)} segments "
-            f"(stage spread={spread_x}px, deadzone={deadzone_half_w * 2}px)."
+            f"CinemaTrack 3.0 Steadicam: Smooth 2.5s glide across {len(smoothed_timeline)} segments (spread={spread_x}px)."
         )
 
         return {
@@ -512,7 +507,7 @@ def analyze_speaker_face_tracking(
         }
 
     # -------------------------------------------------------------------------
-    # 2. TWO-SPEAKER DIALOGUE MODE: Television Director Algorithm
+    # 2. VERIFIED TWO-SPEAKER DIALOGUE MODE: Clean 0.2s TV Broadcast Cuts
     # -------------------------------------------------------------------------
     spk_A_x, spk_B_x = speaker_candidates[0], speaker_candidates[1]
 
@@ -524,53 +519,40 @@ def analyze_speaker_face_tracking(
     if crop_x_B % 2 != 0:
         crop_x_B -= 1
 
-    # Track who is speaking based on mouth motion energy
     active_speaker_history: List[Tuple[float, int]] = []
     current_active = 0
 
     for obs in observations:
         t = obs["rel_t"]
-        faces = obs["faces"]
-
-        motion_A = 0.0
-        motion_B = 0.0
-
-        for f in faces:
-            dist_to_A = abs(f["center_x"] - spk_A_x)
-            dist_to_B = abs(f["center_x"] - spk_B_x)
-            if dist_to_A < dist_to_B:
+        motion_A, motion_B = 0.0, 0.0
+        for f in obs["faces"]:
+            if abs(f["center_x"] - spk_A_x) < abs(f["center_x"] - spk_B_x):
                 motion_A = max(motion_A, f.get("mouth_motion", 0.0))
             else:
                 motion_B = max(motion_B, f.get("mouth_motion", 0.0))
 
-        if motion_A > (motion_B * 1.40) and motion_A > 2.0:
+        if motion_A > (motion_B * 1.45) and motion_A > 2.2:
             current_active = 0
-        elif motion_B > (motion_A * 1.40) and motion_B > 2.0:
+        elif motion_B > (motion_A * 1.45) and motion_B > 2.2:
             current_active = 1
-
         active_speaker_history.append((t, current_active))
 
-    # Apply strict 3.2s minimum dwell so the director doesn't jitter back and forth
-    min_dialogue_dwell = 3.2
+    min_dialogue_dwell = 3.5
     smoothed_timeline: List[Dict[str, Any]] = []
-
     if active_speaker_history:
         curr_speaker = active_speaker_history[0][1]
         seg_start = 0.0
-
         for i in range(1, len(active_speaker_history)):
             t, spk = active_speaker_history[i]
-            if spk != curr_speaker:
-                if (t - seg_start) >= min_dialogue_dwell:
-                    smoothed_timeline.append({
-                        "speaker": curr_speaker,
-                        "t_start": seg_start,
-                        "t_end": t,
-                        "x": crop_x_A if curr_speaker == 0 else crop_x_B
-                    })
-                    curr_speaker = spk
-                    seg_start = t
-
+            if spk != curr_speaker and (t - seg_start) >= min_dialogue_dwell:
+                smoothed_timeline.append({
+                    "speaker": curr_speaker,
+                    "t_start": seg_start,
+                    "t_end": t,
+                    "x": crop_x_A if curr_speaker == 0 else crop_x_B
+                })
+                curr_speaker = spk
+                seg_start = t
         smoothed_timeline.append({
             "speaker": curr_speaker,
             "t_start": seg_start,
@@ -578,30 +560,15 @@ def analyze_speaker_face_tracking(
             "x": crop_x_A if curr_speaker == 0 else crop_x_B
         })
     else:
-        smoothed_timeline.append({
-            "speaker": 0,
-            "t_start": 0.0,
-            "t_end": duration,
-            "x": crop_x_A
-        })
+        smoothed_timeline.append({"speaker": 0, "t_start": 0.0, "t_end": duration, "x": crop_x_A})
 
-    # In broadcast TV interviews, camera switches to the speaker with a rapid 0.20s cut/pan
-    quick_cut_dur = 0.20
     for i in range(len(smoothed_timeline) - 1):
-        seg = smoothed_timeline[i]
-        next_seg = smoothed_timeline[i + 1]
-        if seg["x"] != next_seg["x"]:
-            seg["pan_duration"] = quick_cut_dur
-            seg["next_x"] = next_seg["x"]
+        if smoothed_timeline[i]["x"] != smoothed_timeline[i + 1]["x"]:
+            smoothed_timeline[i]["pan_duration"] = 0.20
+            smoothed_timeline[i]["next_x"] = smoothed_timeline[i + 1]["x"]
 
     dynamic_x_expr = build_crop_expr(smoothed_timeline, crop_x_A)
-    switches_count = max(0, len(smoothed_timeline) - 1)
-    logger.info(
-        f"CinemaTrack TV Director: Clean 0.2s switches across {switches_count} transitions (dwell={min_dialogue_dwell}s)."
-    )
-
     filter_expr = f"crop={crop_w}:{crop_h}:'{dynamic_x_expr}':0,scale={target_w}:{target_h}:flags=lanczos+accurate_rnd"
-    computed_percent = round((crop_x_A / max(1, max_x)) * 100.0, 1)
 
     return {
         "mode": "dialogue_tv_director",
@@ -610,13 +577,13 @@ def analyze_speaker_face_tracking(
             {"label": "Speaker 1 (Left)", "face_center_x": spk_A_x, "crop_x": crop_x_A},
             {"label": "Speaker 2 (Right)", "face_center_x": spk_B_x, "crop_x": crop_x_B}
         ],
-        "switches_count": switches_count,
+        "switches_count": max(0, len(smoothed_timeline) - 1),
         "orig_w": orig_w,
         "orig_h": orig_h,
         "crop_w": crop_w,
         "crop_h": crop_h,
         "crop_x": crop_x_A,
-        "crop_x_percent": computed_percent,
+        "crop_x_percent": round((crop_x_A / max(1, max_x)) * 100.0, 1),
         "speaker_center_x": spk_A_x,
         "fallback_center_x": fallback_center_x,
         "detections_count": len(observations),
