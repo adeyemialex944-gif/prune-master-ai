@@ -11,6 +11,31 @@ from app.services.face_tracker_service import analyze_speaker_face_tracking
 
 logger = logging.getLogger(__name__)
 
+_HW_ENCODER_CACHE: Optional[str] = None
+_HW_ENCODER_CHECKED: bool = False
+
+def _get_hw_encoder(ffmpeg_bin: str) -> Optional[str]:
+    """Detect available GPU H.264 encoder once per process for 5x+ faster rendering."""
+    global _HW_ENCODER_CACHE, _HW_ENCODER_CHECKED
+    if _HW_ENCODER_CHECKED:
+        return _HW_ENCODER_CACHE
+    _HW_ENCODER_CHECKED = True
+    for enc in ("h264_nvenc", "h264_qsv", "h264_amf"):
+        try:
+            p = subprocess.run(
+                [ffmpeg_bin, "-y", "-f", "lavfi", "-i", "color=c=black:s=320x240:d=0.2", "-c:v", enc, "-f", "null", "-"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=6
+            )
+            if p.returncode == 0:
+                _HW_ENCODER_CACHE = enc
+                logger.info(f"Hardware GPU encoder enabled: {enc}")
+                return enc
+        except Exception:
+            continue
+    return None
+
 RESOLUTIONS_BY_ASPECT = {
     "9:16": {
         "4k": {"width": 2160, "height": 3840, "fontsize": 136, "margin_v": 720},
@@ -561,9 +586,13 @@ def render_vertical_clip(
 
     if _src_h > 0 and _src_h < 720:
         logger.info(f"Low-res source detected ({_src_h}p). Applying Deep Studio Remaster & Upscale Enhancement.")
-        filtergraph += ",hqdn3d=2.0:1.5:5.0:4.0,unsharp=5:5:1.15:5:5:0.0,eq=contrast=1.08:brightness=0.02:saturation=1.12"
+        filtergraph += ",hqdn3d=1.5:1.2:3.0:3.0,unsharp=5:5:1.0:5:5:0.0,eq=contrast=1.06:brightness=0.02:saturation=1.10"
     else:
-        filtergraph += ",hqdn3d=1.0:1.0:3.0:3.0,unsharp=5:5:0.65:5:5:0.0,eq=contrast=1.05:brightness=0.01:saturation=1.08"
+        # HD source: fast studio color/contrast polish without heavy CPU 3D denoise
+        filtergraph += ",eq=contrast=1.03:saturation=1.06"
+
+    # Replace slow lanczos+accurate_rnd with fast crisp bicubic scaling
+    filtergraph = filtergraph.replace("flags=lanczos+accurate_rnd", "flags=bicubic")
 
     # 2. Add subtitle / text overlay / watermark burning filter if ASS file is provided and exists
     if subtitle_ass_path and subtitle_ass_path.exists():
@@ -591,32 +620,53 @@ def render_vertical_clip(
         pass
 
     if vocal_boost:
-        af_filters.append("highpass=f=85,loudnorm=I=-15:TP=-1.5:LRA=9")
+        af_filters.append("highpass=f=85,dynaudnorm=f=150:g=15")
 
-    # High-Fidelity Studio Video Engine:
-    # Tuned CRF, fast x264 preset, high profile, level 4.2/5.1, and 320k 48kHz pristine audio
+    # High-Speed Hardware-Accelerated Video Engine (Intel QSV / NVENC / AMF) with fast libx264 fallback
     vq = str(video_quality or "high").lower()
     is_4k = str(resolution).lower() == "4k"
     is_1080 = str(resolution).lower() == "1080p"
 
     if vq == "ultra":
-        crf_val = "15" if is_4k else ("17" if is_1080 else "18")
-        preset_val = "fast"
+        crf_val = "16" if is_4k else ("18" if is_1080 else "19")
+        preset_val = "veryfast"
         maxrate_val = "40M" if is_4k else "25M"
         bufsize_val = "80M" if is_4k else "50M"
         audio_bitrate = "320k"
     elif vq == "balanced":
         crf_val = "22"
-        preset_val = "veryfast"
+        preset_val = "superfast"
         maxrate_val = "16M" if is_4k else "10M"
         bufsize_val = "32M" if is_4k else "20M"
         audio_bitrate = "192k"
-    else:  # "high" (Default: razor-sharp, zero blockiness)
-        crf_val = "17" if is_4k else ("18" if is_1080 else "19")
-        preset_val = "fast"
+    else:  # "high" (Default: crisp quality + 3x faster encoding)
+        crf_val = "18" if is_4k else ("19" if is_1080 else "20")
+        preset_val = "veryfast"
         maxrate_val = "30M" if is_4k else "18M"
         bufsize_val = "60M" if is_4k else "36M"
-        audio_bitrate = "320k"
+        audio_bitrate = "256k"
+
+    # Detect available GPU encoder once per process
+    hw_enc = _get_hw_encoder(ffmpeg_bin)
+    if hw_enc and not is_4k:
+        if hw_enc == "h264_qsv":
+            v_enc_args = ["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", crf_val, "-pix_fmt", "nv12"]
+        elif hw_enc == "h264_nvenc":
+            v_enc_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", crf_val, "-pix_fmt", "yuv420p"]
+        else:
+            v_enc_args = ["-c:v", "h264_amf", "-quality", "speed", "-qp_i", crf_val, "-qp_p", crf_val, "-pix_fmt", "yuv420p"]
+    else:
+        v_enc_args = [
+            "-c:v", "libx264",
+            "-preset", preset_val,
+            "-crf", crf_val,
+            "-tune", "film",
+            "-profile:v", "high",
+            "-level", "5.1" if is_4k else "4.2",
+            "-maxrate", maxrate_val,
+            "-bufsize", bufsize_val,
+            "-pix_fmt", "yuv420p"
+        ]
 
     has_cold_open = (
         hook_start is not None
@@ -653,15 +703,7 @@ def render_vertical_clip(
             "-filter_complex", full_filter,
             "-map", "[v_out]",
             "-map", a_map,
-            "-c:v", "libx264",
-            "-preset", preset_val,
-            "-crf", crf_val,
-            "-tune", "film",
-            "-profile:v", "high",
-            "-level", "5.1" if is_4k else "4.2",
-            "-maxrate", maxrate_val,
-            "-bufsize", bufsize_val,
-            "-pix_fmt", "yuv420p"
+            *v_enc_args
         ]
     else:
         cmd = [
@@ -672,15 +714,7 @@ def render_vertical_clip(
             "-t", str(duration),
             "-i", str(source_video_path),
             "-filter_complex", filtergraph,
-            "-c:v", "libx264",
-            "-preset", preset_val,
-            "-crf", crf_val,
-            "-tune", "film",
-            "-profile:v", "high",
-            "-level", "5.1" if is_4k else "4.2",
-            "-maxrate", maxrate_val,
-            "-bufsize", bufsize_val,
-            "-pix_fmt", "yuv420p"
+            *v_enc_args
         ]
 
         if af_filters:

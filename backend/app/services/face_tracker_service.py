@@ -136,11 +136,11 @@ def analyze_speaker_face_tracking(
         }
 
     duration = max(0.5, end_time - start_time)
-    eff_interval = max(sample_interval, duration / 28.0)
+    eff_interval = max(sample_interval, duration / 14.0)
     num_samples = int(duration / eff_interval) + 1
     sample_times = [min(end_time, start_time + i * eff_interval) for i in range(num_samples)]
 
-    scan_w = min(1280, orig_w)
+    scan_w = min(640, orig_w)
     scale_factor = scan_w / float(orig_w)
     scan_h = int(orig_h * scale_factor)
 
@@ -161,25 +161,6 @@ def analyze_speaker_face_tracking(
 
             small_bgr = cv2.resize(frame, (scan_w, scan_h), interpolation=cv2.INTER_AREA)
             small_gray = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
-
-            t2 = min(end_time, t + 0.12)
-            frame_num2 = int(t2 * total_fps)
-            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_num2)
-            ret2, frame2 = cap.read()
-            if ret2 and frame2 is not None:
-                small_bgr2 = cv2.resize(frame2, (scan_w, scan_h), interpolation=cv2.INTER_AREA)
-                small_gray2 = cv2.cvtColor(small_bgr2, cv2.COLOR_BGR2GRAY)
-            else:
-                small_gray2 = small_gray
-
-            # Optical motion centroid backup (excluding bottom 32% audience)
-            frame_diff = cv2.absdiff(small_gray, small_gray2)
-            _, diff_thresh = cv2.threshold(frame_diff, 18, 255, cv2.THRESH_BINARY)
-            diff_thresh[int(scan_h * 0.68):, :] = 0
-            m = cv2.moments(diff_thresh)
-            if m["m00"] > 100:
-                mcx = int((m["m10"] / m["m00"]) / scale_factor)
-                motion_centers.append(mcx)
 
             raw_faces: List[Tuple[int, int, int, int, float, str]] = []
 
@@ -207,6 +188,27 @@ def analyze_speaker_face_tracking(
                 for (fx, fy, fw, fh) in f1:
                     raw_faces.append((fx, fy, fw, fh, 0.70, "haar_frontal"))
 
+            # Only decode the +0.12s secondary frame for mouth/optical motion if we need to
+            # disambiguate 2+ faces or if no face was found at all (4x faster for solo sermons!)
+            small_gray2 = None
+            if len(raw_faces) != 1:
+                t2 = min(end_time, t + 0.12)
+                frame_num2 = int(t2 * total_fps)
+                cap.set(cv2.CAP_PROP_POS_FRAMES, frame_num2)
+                ret2, frame2 = cap.read()
+                if ret2 and frame2 is not None:
+                    small_bgr2 = cv2.resize(frame2, (scan_w, scan_h), interpolation=cv2.INTER_AREA)
+                    small_gray2 = cv2.cvtColor(small_bgr2, cv2.COLOR_BGR2GRAY)
+
+            if not raw_faces and small_gray2 is not None:
+                frame_diff = cv2.absdiff(small_gray, small_gray2)
+                _, diff_thresh = cv2.threshold(frame_diff, 18, 255, cv2.THRESH_BINARY)
+                diff_thresh[int(scan_h * 0.68):, :] = 0
+                m = cv2.moments(diff_thresh)
+                if m["m00"] > 100:
+                    mcx = int((m["m10"] / m["m00"]) / scale_factor)
+                    motion_centers.append(mcx)
+
             frame_faces = []
             for (fx, fy, fw, fh, conf, model_name) in raw_faces:
                 orig_face_cx = int((fx + (fw // 2)) / scale_factor)
@@ -227,7 +229,7 @@ def analyze_speaker_face_tracking(
                 mouth_x2 = min(scan_w, fx + int(fw * 0.80))
 
                 motion_energy = 0.0
-                if mouth_y2 > mouth_y1 and mouth_x2 > mouth_x1:
+                if small_gray2 is not None and mouth_y2 > mouth_y1 and mouth_x2 > mouth_x1:
                     m1 = small_gray[mouth_y1:mouth_y2, mouth_x1:mouth_x2]
                     m2 = small_gray2[mouth_y1:mouth_y2, mouth_x1:mouth_x2]
                     if m1.shape == m2.shape and m1.size > 0:
