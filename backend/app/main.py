@@ -33,7 +33,7 @@ def _recover_interrupted_jobs():
         interrupted_jobs = db.query(Job).filter(Job.status == "running").all()
         for j in interrupted_jobs:
             j.status = "interrupted"
-            j.message = "Interrupted by server restart. Ready to transcribe."
+            j.message = "Interrupted by server update. Please click Cut / Analyze again."
         interrupted_videos = db.query(Video).filter(Video.status == "transcribing").all()
         for v in interrupted_videos:
             v.status = "audio_ready"

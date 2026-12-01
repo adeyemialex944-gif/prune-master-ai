@@ -1579,7 +1579,7 @@ export default function App() {
                   }
                 }))
 
-                if (jData.status === 'completed' || jData.status === 'failed') {
+                if (jData.status === 'completed' || jData.status === 'failed' || jData.status === 'interrupted') {
                   clearInterval(pollTimer)
                   loadClips()
                 }
@@ -1698,10 +1698,10 @@ export default function App() {
                   setActiveMomentPreview(hlList[0])
                 }
                 loadVideos()
-              } else if (jData.status === 'failed') {
+              } else if (jData.status === 'failed' || jData.status === 'interrupted') {
                 clearInterval(pollInterval)
                 setIsAnalyzingVideo(false)
-                setAnalysisMessage(`Analysis failed: ${jData.message}`)
+                setAnalysisMessage(`Analysis stopped: ${jData.message}`)
               }
             }
           } catch (err) {
@@ -1837,7 +1837,7 @@ export default function App() {
                 setTimeout(() => handleSaveAllToDevice(), 1200)
                 checkHealth()
                 fetchTrialStatus()
-              } else if (jData.status === 'failed') {
+              } else if (jData.status === 'failed' || jData.status === 'interrupted') {
                 clearInterval(pollInterval)
                 setIsCuttingSelectedMoments(false)
               }
@@ -1917,7 +1917,7 @@ export default function App() {
                   setActiveMiningJob(null)
                   setAutoMiningVideo(null)
                 }, 1800)
-              } else if (jData.status === 'failed') {
+              } else if (jData.status === 'failed' || jData.status === 'interrupted') {
                 clearInterval(pollInterval)
               }
             }
@@ -2051,10 +2051,10 @@ export default function App() {
               loadVideos()
               checkHealth()
               fetchTrialStatus()
-            } else if (jData.status === 'failed') {
+            } else if (jData.status === 'failed' || jData.status === 'interrupted') {
               clearInterval(pollInterval)
               setIsExecutingAutonomous(false)
-              setAutonomousStatusMsg(`Error: ${jData.message}`)
+              setAutonomousStatusMsg(`Stopped: ${jData.message}`)
             }
           }
         } catch (pollErr) {
