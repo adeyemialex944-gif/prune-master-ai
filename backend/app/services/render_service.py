@@ -675,108 +675,157 @@ def render_vertical_clip(
     )
     hook_dur = round(float(hook_end - hook_start), 3) if has_cold_open else 0.0
 
-    if has_cold_open:
-        # Prepend 2.5-5.5s cold-open hook at t=0 before main clip
-        if "[0:v]" in filtergraph:
-            v_chain = filtergraph.replace("[0:v]", "[v_cat]", 1) + "[v_out]"
-        else:
-            v_chain = f"[v_cat]{filtergraph}[v_out]"
-
-        if af_filters:
-            a_chain = f";[a_cat]{', '.join(af_filters)}[a_out]"
-            a_map = "[a_out]"
-        else:
-            a_chain = ""
-            a_map = "[a_cat]"
-
-        full_filter = f"[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v_cat][a_cat];{v_chain}{a_chain}"
-        cmd = [
+    def _run_ffmpeg_single(
+        in_start: float,
+        in_dur: float,
+        fg: str,
+        out_file: Path,
+        report_progress: bool = True
+    ) -> bool:
+        c = [
             ffmpeg_bin,
             "-y",
             "-threads", "0",
-            "-ss", str(hook_start),
-            "-t", str(hook_dur),
+            "-ss", str(in_start),
+            "-t", str(in_dur),
             "-i", str(source_video_path),
-            "-ss", str(start_time),
-            "-t", str(duration),
-            "-i", str(source_video_path),
-            "-filter_complex", full_filter,
-            "-map", "[v_out]",
-            "-map", a_map,
+            "-filter_complex", fg,
             *v_enc_args
         ]
-    else:
-        cmd = [
-            ffmpeg_bin,
-            "-y",
-            "-threads", "0",
-            "-ss", str(start_time),
-            "-t", str(duration),
-            "-i", str(source_video_path),
-            "-filter_complex", filtergraph,
-            *v_enc_args
-        ]
-
         if af_filters:
-            cmd.extend(["-af", ", ".join(af_filters)])
+            c.extend(["-af", ", ".join(af_filters)])
+        c.extend([
+            "-c:a", "aac",
+            "-b:a", audio_bitrate,
+            "-ar", "48000",
+            "-movflags", "+faststart",
+            str(out_file)
+        ])
 
-    cmd.extend([
-        "-c:a", "aac",
-        "-b:a", audio_bitrate,
-        "-ar", "48000",
-        "-movflags", "+faststart",
-        str(output_clip_path)
-    ])
-
-    if progress_callback:
-        progress_callback(25, f"Encoding {aspect_label} video and burning captions...")
-
-    try:
-        # Crucial: stdout MUST be DEVNULL so child process doesn't block on unread pipe buffers (causes 26% freeze)
-        process = subprocess.Popen(
-            cmd,
+        proc = subprocess.Popen(
+            c,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace"
         )
-
-        stderr_lines = []
-        time_pattern = re.compile(r"time=(\d+):(\d+):(\d+\.\d+)")
+        err_tail = []
+        t_pat = re.compile(r"time=(\d+):(\d+):(\d+\.\d+)")
         while True:
-            line = process.stderr.readline()
-            if not line and process.poll() is not None:
+            ln = proc.stderr.readline()
+            if not ln and proc.poll() is not None:
                 break
-            if line:
-                stderr_lines.append(line)
-                if len(stderr_lines) > 40:
-                    stderr_lines.pop(0)
-                match = time_pattern.search(line)
-                if match:
-                    hours, mins, secs = match.groups()
-                    current_secs = int(hours) * 3600 + int(mins) * 60 + float(secs)
-                    pct = 25 + int((current_secs / duration) * 70)
-                    pct = min(96, max(25, pct))
-                    if progress_callback:
-                        progress_callback(pct, f"Rendering {aspect_label} frames ({int(current_secs)}s / {int(duration)}s)...")
-
+            if ln:
+                err_tail.append(ln)
+                if len(err_tail) > 40:
+                    err_tail.pop(0)
+                if report_progress and progress_callback:
+                    m = t_pat.search(ln)
+                    if m:
+                        hours, mins, secs = m.groups()
+                        current_secs = int(hours) * 3600 + int(mins) * 60 + float(secs)
+                        pct = 25 + int((current_secs / max(0.1, in_dur)) * 70)
+                        pct = min(96, max(25, pct))
+                        progress_callback(pct, f"Rendering {aspect_label} frames ({int(current_secs)}s / {int(in_dur)}s)...")
         try:
-            process.wait(timeout=180)  # Maximum 3 minutes execution ceiling to prevent hung cloud processes
+            proc.wait(timeout=180)
         except subprocess.TimeoutExpired:
-            process.kill()
+            proc.kill()
             logger.error("FFmpeg render timed out after 180s - process killed.")
             return False
 
-        if process.returncode != 0:
-            err_output = "".join(stderr_lines[-15:])
-            logger.error(f"FFmpeg render failed: {err_output}")
+        if proc.returncode != 0:
+            err_output = "".join(err_tail[-15:])
+            logger.error(f"FFmpeg render failed ({proc.returncode}): {err_output}")
             return False
 
-        if progress_callback:
-            progress_callback(100, f"{aspect_label} clip ready!")
+        return out_file.exists() and out_file.stat().st_size > 0
 
-        return output_clip_path.exists() and output_clip_path.stat().st_size > 0
+    if progress_callback:
+        progress_callback(25, f"Encoding {aspect_label} video and burning captions...")
+
+    try:
+        if has_cold_open:
+            import uuid as _uuid
+            uid = _uuid.uuid4().hex[:8]
+            temp_hook_mp4 = TEMP_DIR / f"hook_{uid}.mp4"
+            temp_main_mp4 = TEMP_DIR / f"main_{uid}.mp4"
+            concat_txt = TEMP_DIR / f"concat_{uid}.txt"
+            main_ass_file = None
+
+            try:
+                hook_fg = filtergraph
+                if subtitle_ass_path and subtitle_ass_path.exists():
+                    # Shift Dialogue timestamps back by -hook_dur for temp_main_mp4
+                    main_ass_file = TEMP_DIR / f"main_{uid}.ass"
+                    ass_lines = subtitle_ass_path.read_text(encoding="utf-8").splitlines()
+                    shifted_lines = []
+                    dlg_pat = re.compile(r"^(Dialogue:\s*\d+,)(\d+:\d{2}:\d{2}\.\d{2}),(\d+:\d{2}:\d{2}\.\d{2}),(.*)$")
+
+                    def _parse_ass_t(ts: str) -> float:
+                        h, m, s = ts.split(":")
+                        return int(h) * 3600 + int(m) * 60 + float(s)
+
+                    for line in ass_lines:
+                        dm = dlg_pat.match(line)
+                        if dm:
+                            t1 = _parse_ass_t(dm.group(2)) - hook_dur
+                            t2 = _parse_ass_t(dm.group(3)) - hook_dur
+                            if t2 > 0.05:
+                                shifted_lines.append(f"{dm.group(1)}{format_ass_time(max(0.0, t1))},{format_ass_time(max(0.1, t2))},{dm.group(4)}")
+                        else:
+                            shifted_lines.append(line)
+                    main_ass_file.write_text("\n".join(shifted_lines), encoding="utf-8")
+
+                    orig_ass_esc = str(subtitle_ass_path).replace("\\", "/").replace(":", "\\:")
+                    main_ass_esc = str(main_ass_file).replace("\\", "/").replace(":", "\\:")
+                    main_fg = filtergraph.replace(orig_ass_esc, main_ass_esc)
+                else:
+                    main_fg = filtergraph
+
+                ok_hook = _run_ffmpeg_single(float(hook_start), hook_dur, hook_fg, temp_hook_mp4, report_progress=False)
+                if not ok_hook:
+                    # Fallback to standard single-clip render if hook fails
+                    ok_main = _run_ffmpeg_single(start_time, duration, main_fg, output_clip_path, report_progress=True)
+                    if ok_main and progress_callback:
+                        progress_callback(100, f"{aspect_label} clip ready!")
+                    return ok_main
+
+                ok_main = _run_ffmpeg_single(start_time, duration, main_fg, temp_main_mp4, report_progress=True)
+                if not ok_main:
+                    return False
+
+                concat_txt.write_text(
+                    f"file '{str(temp_hook_mp4).replace(chr(92), '/')}'\nfile '{str(temp_main_mp4).replace(chr(92), '/')}'\n",
+                    encoding="utf-8"
+                )
+                join_res = subprocess.run(
+                    [ffmpeg_bin, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt), "-c", "copy", "-movflags", "+faststart", str(output_clip_path)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=30
+                )
+                if join_res.returncode != 0:
+                    logger.error(f"Concat join failed: {join_res.stderr[-300:]}")
+                    return False
+
+                if progress_callback:
+                    progress_callback(100, f"{aspect_label} clip ready!")
+                return output_clip_path.exists() and output_clip_path.stat().st_size > 0
+            finally:
+                for p in (temp_hook_mp4, temp_main_mp4, concat_txt, main_ass_file):
+                    if p and p.exists():
+                        try:
+                            p.unlink()
+                        except Exception:
+                            pass
+        else:
+            ok = _run_ffmpeg_single(start_time, duration, filtergraph, output_clip_path, report_progress=True)
+            if ok and progress_callback:
+                progress_callback(100, f"{aspect_label} clip ready!")
+            return ok
 
     except Exception as e:
         logger.error(f"Render process error: {e}")
