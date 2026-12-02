@@ -48,7 +48,7 @@ from app.services.video_service import (
 
 from app.services.transcription_service import transcribe_audio_file
 
-from app.services.highlight_service import extract_video_highlights, find_best_internal_hook, extract_video_sections
+from app.services.highlight_service import extract_video_highlights, find_best_internal_hook, extract_video_sections, extract_long_highlight_block
 
 from app.services.render_service import (
 
@@ -1987,6 +1987,123 @@ def get_video_topic_sections(
     db.commit()
     background_tasks.add_task(run_sections_worker, video_id=video_id, job_id=job_id)
     return {"status": "queued", "job_id": job_id}
+
+class LongHighlightRequest(BaseModel):
+    target_minutes: int = 10
+    framing_mode: Optional[str] = "smart_face"
+    burn_captions: Optional[bool] = True
+    caption_style: Optional[str] = "word_red"
+    resolution: Optional[str] = "1080p"
+    aspect_ratio: Optional[str] = "16:9"
+
+def run_long_highlight_worker(
+    video_id: int,
+    job_id: str,
+    target_minutes: int,
+    framing_mode: str,
+    burn_captions: bool,
+    caption_style: str,
+    resolution: str,
+    aspect_ratio: str
+):
+    db = SessionLocal()
+    try:
+        video = db.query(Video).filter(Video.id == video_id).first()
+        job = db.query(Job).filter(Job.id == job_id).first()
+        if not video or not job:
+            return
+        t_file = Path(video.transcript_path) if video.transcript_path else (TRANSCRIPTS_DIR / f"{video.id}_transcript.json")
+        if not t_file.exists():
+            job.progress = 15
+            job.message = f"Transcribing sermon to find best {target_minutes}-minute highlight..."
+            db.commit()
+            source_video = UPLOADS_DIR / video.filename
+            audio_path = TEMP_DIR / f"{video.id}_audio.wav"
+            extract_audio(source_video, audio_path)
+            user_key = (video.user.gemini_api_key if video.user and video.user.gemini_api_key else None) or os.environ.get("GEMINI_API_KEY")
+            tdata = transcribe_audio_file(audio_path, model_size="tiny", api_key=user_key)
+            with open(t_file, "w", encoding="utf-8") as f:
+                json.dump(tdata, f, indent=2, ensure_ascii=False)
+            video.transcript_path = str(t_file)
+            video.status = "transcribed"
+            db.commit()
+        else:
+            with open(t_file, "r", encoding="utf-8") as f:
+                tdata = json.load(f)
+
+        job.progress = 40
+        job.message = f"Finding best {target_minutes}-minute sermon highlight..."
+        db.commit()
+        user_gemini_key = (video.user.gemini_api_key if video.user and video.user.gemini_api_key else None) or os.environ.get("GEMINI_API_KEY")
+        preferred_model = (video.user.gemini_model if video.user and video.user.gemini_model else None) or os.environ.get("GEMINI_MODEL") or "gemini-flash-lite-latest"
+        block = extract_long_highlight_block(tdata, target_minutes=target_minutes, api_key=user_gemini_key, preferred_model=preferred_model)
+        if not block:
+            job.status = "failed"
+            job.message = "Could not extract long highlight block from transcript."
+            db.commit()
+            return
+
+        db.close()
+        run_cut_selected_segments_worker(
+            video_id=video_id,
+            job_id=job_id,
+            segments=[block],
+            framing_mode=framing_mode,
+            burn_captions=burn_captions,
+            caption_style=caption_style,
+            resolution=resolution,
+            aspect_ratio=aspect_ratio
+        )
+    except Exception as e:
+        logger.error(f"Long highlight worker failed: {e}", exc_info=True)
+        try:
+            job = db.query(Job).filter(Job.id == job_id).first()
+            if job:
+                job.status = "failed"
+                job.message = f"Long highlight error: {str(e)}"
+                db.commit()
+        except Exception:
+            pass
+    finally:
+        try:
+            db.close()
+        except Exception:
+            pass
+
+@router.post("/{video_id}/long-highlight")
+def cut_long_sermon_highlight(
+    video_id: int,
+    req: LongHighlightRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db)
+):
+    video = db.query(Video).filter(Video.id == video_id).first()
+    if not video:
+        raise HTTPException(status_code=404, detail="Video not found")
+    mins = max(1, min(60, int(req.target_minutes or 10)))
+    job_id = f"job_long_{uuid.uuid4().hex[:12]}"
+    job = Job(
+        id=job_id,
+        job_type="long_highlight",
+        status="running",
+        progress=5,
+        message=f"Preparing best {mins}-minute video cut...",
+        details=None
+    )
+    db.add(job)
+    db.commit()
+    background_tasks.add_task(
+        run_long_highlight_worker,
+        video_id=video_id,
+        job_id=job_id,
+        target_minutes=mins,
+        framing_mode=req.framing_mode or "smart_face",
+        burn_captions=req.burn_captions if req.burn_captions is not None else True,
+        caption_style=req.caption_style or "word_red",
+        resolution=req.resolution or "1080p",
+        aspect_ratio=req.aspect_ratio or "16:9"
+    )
+    return {"status": "queued", "job_id": job_id, "target_minutes": mins}
 
 @router.post("/{video_id}/cut-segments")
 def cut_selected_video_segments(

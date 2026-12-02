@@ -817,3 +817,147 @@ Return strictly a valid JSON array:
             cur_segs = []
 
     return sections
+
+
+def extract_long_highlight_block(
+    transcript: Dict[str, Any],
+    target_minutes: int = 10,
+    api_key: Optional[str] = None,
+    preferred_model: str = "gemini-flash-lite-latest"
+) -> Optional[Dict[str, Any]]:
+    """
+    Long-Form Sermon Highlight Extractor (10m, 15m, 20m):
+    Finds the single best continuous teaching block of ~target_minutes duration
+    from a full sermon transcript, snapping cleanly to sentence boundaries.
+    """
+    segments = transcript.get("segments", [])
+    if not segments:
+        return None
+
+    total_dur = float(transcript.get("duration") or segments[-1].get("end", 0.0) or 0.0)
+    target_sec = float(target_minutes) * 60.0
+
+    # If the entire video is shorter than or close to target_sec, return the full main speech block
+    if total_dur <= target_sec * 1.05:
+        s_t = float(segments[0].get("start", 0.0))
+        e_t = float(segments[-1].get("end", total_dur))
+        combined = " ".join(str(s.get("text", "")).strip() for s in segments[:12]).strip()
+        return {
+            "id": f"long_{target_minutes}m",
+            "title": f"[{target_minutes}m Highlight] {clean_title_from_text(combined)}",
+            "start_time": round(s_t, 2),
+            "end_time": round(e_t, 2),
+            "duration": round(e_t - s_t, 2),
+            "score": 96,
+            "reason": f"Best {target_minutes}-minute continuous sermon highlight",
+            "text": combined,
+            "method": "long_highlight_full"
+        }
+
+    # Try Gemini AI to pinpoint the most impactful continuous N-minute teaching block
+    if api_key and api_key.strip():
+        lines = []
+        bucket_text = []
+        bucket_start = float(segments[0].get("start", 0.0))
+        for seg in segments:
+            s_end = float(seg.get("end", bucket_start))
+            bucket_text.append(str(seg.get("text", "")).strip())
+            if (s_end - bucket_start) >= 30.0 or seg is segments[-1]:
+                lines.append(f"[{round(bucket_start, 1)}s - {round(s_end, 1)}s]: {' '.join(bucket_text)}")
+                bucket_text = []
+                bucket_start = s_end
+        condensed = "\n".join(lines)
+
+        min_s = round(target_sec * 0.90, 1)
+        max_s = round(target_sec * 1.10, 1)
+        prompt = f"""You are a master sermon video editor.
+From this timestamped sermon transcript (total duration: {round(total_dur, 1)}s), select the SINGLE BEST continuous {target_minutes}-minute teaching block ({min_s}s to {max_s}s long) that delivers the strongest revelation, highest engagement, and a complete message from start to finish.
+
+Return strictly a valid JSON object:
+{{
+  "title": "Compelling {target_minutes}-Minute Sermon Title (4-8 words)",
+  "start_time": 0.0,
+  "end_time": {target_sec},
+  "reason": "Why this {target_minutes}-minute block is the best part of the sermon"
+}}
+
+Transcript:
+{condensed}"""
+
+        headers = {"Content-Type": "application/json"}
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.25}
+        }
+        for model_name in [preferred_model or "gemini-flash-lite-latest", "gemini-flash-lite-latest", "gemini-2.5-flash"]:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key.strip()}"
+            try:
+                res = requests.post(url, headers=headers, json=payload, timeout=45)
+                if res.status_code != 200:
+                    continue
+                item = json.loads(res.json()["candidates"][0]["content"]["parts"][0]["text"])
+                if isinstance(item, list) and item:
+                    item = item[0]
+                if isinstance(item, dict):
+                    st = max(0.0, float(item.get("start_time", 0.0)))
+                    en = min(total_dur, float(item.get("end_time", st + target_sec)))
+                    if (en - st) >= target_sec * 0.65:
+                        matched = [s for s in segments if float(s.get("end", 0)) > st and float(s.get("start", 0)) < en]
+                        if matched:
+                            st = float(matched[0].get("start", st))
+                            en = float(matched[-1].get("end", en))
+                        txt = " ".join(str(s.get("text", "")).strip() for s in matched[:12]).strip()
+                        return {
+                            "id": f"long_{target_minutes}m",
+                            "title": f"[{target_minutes}m Highlight] {item.get('title', 'Best Sermon Section')}",
+                            "start_time": round(st, 2),
+                            "end_time": round(en, 2),
+                            "duration": round(en - st, 2),
+                            "score": 97,
+                            "reason": item.get("reason", f"Best {target_minutes}-minute teaching highlight"),
+                            "text": txt,
+                            "method": f"long_highlight_{model_name}"
+                        }
+            except Exception as e:
+                logger.warning(f"Long highlight Gemini error ({model_name}): {e}")
+                continue
+
+    # Rule-based sliding window over segments for best ~target_sec block
+    best_score = -1.0
+    best_block = None
+    n = len(segments)
+    for i in range(n):
+        st = float(segments[i].get("start", 0.0))
+        if total_dur - st < target_sec * 0.70 and i > 0:
+            break
+        block_texts = []
+        end_idx = i
+        for j in range(i, n):
+            block_texts.append(str(segments[j].get("text", "")).strip())
+            en = float(segments[j].get("end", st))
+            end_idx = j
+            if (en - st) >= target_sec:
+                break
+        combined = " ".join(block_texts)
+        lower = combined.lower()
+        words = re.findall(r'\b[a-zA-Z]+\b', lower)
+        kw_hits = sum(1 for w in words if w in SERMON_KEYWORDS or w in PODCAST_KEYWORDS)
+        climax_hits = sum(1 for m in CLIMAX_MARKERS if m in lower)
+        viral_hits = sum(1 for v in VIRAL_STATEMENT_MARKERS if v in lower)
+        score = kw_hits + (climax_hits * 8.0) + (viral_hits * 10.0)
+        if score > best_score:
+            best_score = score
+            en_val = float(segments[end_idx].get("end", st + target_sec))
+            sample_txt = " ".join(block_texts[:10]).strip()
+            best_block = {
+                "id": f"long_{target_minutes}m",
+                "title": f"[{target_minutes}m Highlight] {clean_title_from_text(sample_txt)}",
+                "start_time": round(st, 2),
+                "end_time": round(en_val, 2),
+                "duration": round(en_val - st, 2),
+                "score": 95,
+                "reason": f"Highest-density {target_minutes}-minute teaching section",
+                "text": sample_txt,
+                "method": "long_highlight_rule_based"
+            }
+    return best_block

@@ -1772,6 +1772,64 @@ export default function App() {
     }
   }
 
+  // 1-Click Long-Form Sermon Highlight Cutter (10m, 15m, 20m)
+  const handleCutLongHighlight = async (video: VideoItem, targetMinutes: number) => {
+    setAnalyzingVideo(video)
+    setIsCuttingSelectedMoments(true)
+    try {
+      const res = await fetch(`/api/videos/${video.id}/long-highlight`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+        body: JSON.stringify({
+          target_minutes: targetMinutes,
+          framing_mode: framingMode,
+          burn_captions: burnCaptions,
+          caption_style: captionStyle,
+          resolution: resolution,
+          aspect_ratio: aspectRatio
+        })
+      })
+      if (!res.ok) throw new Error(`Long highlight request failed (${res.status})`)
+      const data = await res.json()
+      if (data.job_id) {
+        const jobId = data.job_id
+        setCutSegmentsJob({
+          jobId,
+          status: 'running',
+          progress: 5,
+          message: `Finding & cutting best ${targetMinutes}-minute sermon highlight...`
+        })
+        const pollInterval = setInterval(async () => {
+          try {
+            const jRes = await fetch(`/api/jobs/${jobId}`)
+            if (jRes.ok) {
+              const jData = await jRes.json()
+              setCutSegmentsJob({
+                jobId,
+                status: jData.status,
+                progress: jData.progress || 5,
+                message: jData.message || `Cutting ${targetMinutes}-min highlight...`
+              })
+              if (jData.status === 'completed') {
+                clearInterval(pollInterval)
+                setIsCuttingSelectedMoments(false)
+                loadClips()
+                checkHealth()
+                fetchTrialStatus()
+              } else if (jData.status === 'failed' || jData.status === 'interrupted') {
+                clearInterval(pollInterval)
+                setIsCuttingSelectedMoments(false)
+              }
+            }
+          } catch {}
+        }, 1200)
+      }
+    } catch (err: any) {
+      setIsCuttingSelectedMoments(false)
+      alert(`Error cutting ${targetMinutes}-min highlight: ${err.message}`)
+    }
+  }
+
   // ViralMinner Pipeline: Multi-Clip Miner
   // 1. Analyze Video to Discover Important Segments
   const handleAnalyzeVideo = async (video: VideoItem) => {
@@ -4197,6 +4255,28 @@ export default function App() {
                             )
                           })}
                         </div>
+                        {/* 1-Click Long-Form Sermon Highlight Cutter (10m / 15m / 20m) */}
+                        {(analyzingVideo || videos[0]) && (
+                          <div className="mt-3 pt-3 border-t border-zinc-800/80 flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11px] font-semibold text-amber-300 flex items-center gap-1.5">
+                              <Clock className="h-3.5 w-3.5" />
+                              <span>1-Click Long Sermon Highlight ({(analyzingVideo || videos[0]).original_name.slice(0, 24)}...):</span>
+                            </span>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {[10, 15, 20].map((mins) => (
+                                <button
+                                  key={mins}
+                                  type="button"
+                                  disabled={isCuttingSelectedMoments}
+                                  onClick={() => handleCutLongHighlight(analyzingVideo || videos[0], mins)}
+                                  className="px-2.5 py-1 rounded-lg bg-amber-950/70 hover:bg-amber-900 border border-amber-600/60 text-amber-200 text-[11px] font-bold transition-all cursor-pointer disabled:opacity-50"
+                                >
+                                  ✂️ Cut {mins}-Min Video
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -4880,9 +4960,12 @@ export default function App() {
                           <div>
                             <h5 className="text-xs font-bold text-white">{sec.title}</h5>
                             <span className="text-[10px] font-mono text-emerald-400">
-                              {formatSecsAndMins(Math.round(sec.start_time))} &rarr; {formatSecsAndMins(Math.round(sec.end_time))} ({Math.round(sec.duration)}s)
+                              {formatSecsAndMins(Math.round(sec.start_time))} &rarr; {formatSecsAndMins(Math.round(sec.end_time))}
                             </span>
                           </div>
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-950/80 text-amber-300 border border-amber-600/60 font-mono font-bold shrink-0">
+                            {sec.duration >= 60 ? `~${Math.max(1, Math.round(sec.duration / 60))} min` : `${Math.round(sec.duration)}s`}
+                          </span>
                         </div>
                         <p className="text-[11px] text-zinc-400 line-clamp-2">{sec.reason}</p>
                         <div className="flex flex-wrap items-center gap-1.5 pt-1">
