@@ -4793,6 +4793,53 @@ export default function App() {
                       )}
                     </div>
                   </div>
+                  {/* Always-Visible Long Sermon Highlight Cutter (10m / 15m / 20m) & Topic Section Splitter */}
+                  <div className="p-4 rounded-xl bg-gradient-to-r from-amber-950/30 via-[#11111a] to-emerald-950/30 border border-amber-700/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-1.5 text-xs font-bold text-amber-300">
+                        <Clock className="h-4 w-4 shrink-0" />
+                        <span>Long Sermon Cutter &amp; Topic Sections</span>
+                      </div>
+                      <p className="text-[11px] text-zinc-400 mt-0.5">
+                        Separate a sermon into topical chapters or 1-click cut the best 10, 15, or 20-minute teaching block in {aspectRatio === 'both' ? '9:16 + 16:9 Both' : aspectRatio}.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <button
+                        type="button"
+                        disabled={isSeparatingSections || isAnalyzingVideo}
+                        onClick={() => {
+                          const targetVid = analyzingVideo || videos[0]
+                          if (!targetVid) {
+                            alert('Please upload a video or select one from your library first!')
+                            return
+                          }
+                          handleSeparateSections(targetVid)
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white text-xs font-bold transition-all cursor-pointer shadow"
+                      >
+                        {isSeparatingSections ? '⏳ Separating...' : '📚 Separate Topic Sections'}
+                      </button>
+                      {[10, 15, 20].map((mins) => (
+                        <button
+                          key={mins}
+                          type="button"
+                          disabled={isCuttingSelectedMoments}
+                          onClick={() => {
+                            const targetVid = analyzingVideo || videos[0]
+                            if (!targetVid) {
+                              alert('Please upload a video or select one from your library first!')
+                              return
+                            }
+                            handleCutLongHighlight(targetVid, mins)
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-amber-700/80 hover:bg-amber-600 disabled:opacity-50 text-white text-xs font-bold transition-all cursor-pointer shadow"
+                        >
+                          ✂️ Cut {mins}-Min Video
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                   {/* Full-Video Key Moments Intelligence (For 1hr - 2hr+ Long Videos) */}
                   <div className="p-4 rounded-xl bg-gradient-to-r from-purple-950/40 via-[#11111a] to-indigo-950/30 border border-purple-800/40 space-y-2.5">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
