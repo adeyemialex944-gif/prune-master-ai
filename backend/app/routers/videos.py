@@ -48,7 +48,7 @@ from app.services.video_service import (
 
 from app.services.transcription_service import transcribe_audio_file
 
-from app.services.highlight_service import extract_video_highlights, find_best_internal_hook
+from app.services.highlight_service import extract_video_highlights, find_best_internal_hook, extract_video_sections
 
 from app.services.render_service import (
 
@@ -1574,7 +1574,9 @@ class AnalyzeVideoRequest(BaseModel):
     lab_mode: Optional[str] = "sermon"
     min_duration: Optional[float] = 15.0
     max_duration: Optional[float] = 60.0
-    timeline_strategy: Optional[str] = "timeline_balanced"
+    timeline_strategy: Optional[str] = "top_peaks"
+    section_start: Optional[float] = None
+    section_end: Optional[float] = None
 
 def run_analyze_video_worker(
     video_id: int,
@@ -1704,14 +1706,27 @@ def analyze_video_moments(
             user_gemini_key = (video.user.gemini_api_key if video.user and video.user.gemini_api_key else None) or os.environ.get("GEMINI_API_KEY")
             preferred_model = (video.user.gemini_model if video.user and video.user.gemini_model else None) or os.environ.get("GEMINI_MODEL") or "gemini-flash-lite-latest"
 
+            # Optional section slicing: mine N reels strictly from inside a chosen topical section
+            target_tdata = tdata
+            if req.section_start is not None and req.section_end is not None and req.section_end > req.section_start:
+                sec_segs = [
+                    s for s in tdata.get("segments", [])
+                    if float(s.get("end", 0)) > req.section_start and float(s.get("start", 0)) < req.section_end
+                ]
+                target_tdata = {
+                    **tdata,
+                    "segments": sec_segs,
+                    "duration": float(req.section_end - req.section_start)
+                }
+
             highlights = extract_video_highlights(
-                tdata,
+                target_tdata,
                 api_key=user_gemini_key,
                 min_duration=req.min_duration or 15.0,
                 max_duration=req.max_duration or 60.0,
                 target_count=req.clip_count or 5,
                 lab_mode=req.lab_mode or "sermon",
-                timeline_strategy=req.timeline_strategy or "timeline_balanced",
+                timeline_strategy=req.timeline_strategy or "top_peaks",
                 preferred_model=preferred_model
             )
             return {
@@ -1793,88 +1808,98 @@ def run_cut_selected_segments_worker(
 
         video_path = UPLOADS_DIR / video.filename
         mined_clips = []
-        total_clips = max(1, len(segments))
-        budget_per_clip = 90.0 / total_clips
+        ratios_to_render = ["9:16", "16:9"] if str(aspect_ratio).lower() == "both" else [aspect_ratio]
+        total_tasks = max(1, len(segments) * len(ratios_to_render))
+        budget_per_clip = 90.0 / total_tasks
+        task_idx = 0
 
-        for idx, seg in enumerate(segments, 1):
-            clip = Clip(
-                video_id=video.id,
-                user_id=video.user_id,
-                title=seg.get("title", f"Clip {idx}"),
-                start_time=float(seg["start_time"]),
-                end_time=float(seg["end_time"]),
-                aspect_ratio=f"{aspect_ratio} ({resolution})",
-                status="rendering",
-                caption_style=caption_style if burn_captions else "none"
-            )
-            db.add(clip)
-            db.commit()
-            db.refresh(clip)
+        for seg_idx, seg in enumerate(segments, 1):
+            for cur_ratio in ratios_to_render:
+                task_idx += 1
+                ratio_tag = " [16:9]" if cur_ratio == "16:9" and len(ratios_to_render) > 1 else (" [9:16]" if cur_ratio == "9:16" and len(ratios_to_render) > 1 else "")
+                clip = Clip(
+                    video_id=video.id,
+                    user_id=video.user_id,
+                    title=f"{seg.get('title', f'Clip {seg_idx}')}{ratio_tag}",
+                    start_time=float(seg["start_time"]),
+                    end_time=float(seg["end_time"]),
+                    aspect_ratio=f"{cur_ratio} ({resolution})",
+                    status="rendering",
+                    caption_style=caption_style if burn_captions else "none"
+                )
+                db.add(clip)
+                db.commit()
+                db.refresh(clip)
 
-            # Thumbnail
-            thumb_name = f"clip_{clip.id}_thumb.jpg"
-            thumb_path = TEMP_DIR / thumb_name
-            generate_thumbnail(video_path, thumb_path, time_sec=clip.start_time + 0.5)
-            clip.thumbnail_path = f"/media/temp/{thumb_name}"
-            db.commit()
+                # Thumbnail
+                thumb_name = f"clip_{clip.id}_thumb.jpg"
+                thumb_path = TEMP_DIR / thumb_name
+                generate_thumbnail(video_path, thumb_path, time_sec=clip.start_time + 0.5)
+                clip.thumbnail_path = f"/media/temp/{thumb_name}"
+                db.commit()
 
-            # Cold-Open Hook Extraction: take the strongest 2.5-5.5s important moment inside the clip
-            # and place it at the very start (0:00) as a hook before the full clip plays.
-            internal_hook = find_best_internal_hook(tdata, clip.start_time, clip.end_time) if tdata else None
-            hook_s = internal_hook["hook_start"] if internal_hook else None
-            hook_e = internal_hook["hook_end"] if internal_hook else None
+                # Cold-Open Hook Extraction for 9:16 shorts (skip for 16:9 landscape or full >2m sections)
+                clip_dur = clip.end_time - clip.start_time
+                internal_hook = (
+                    find_best_internal_hook(tdata, clip.start_time, clip.end_time)
+                    if (tdata and cur_ratio == "9:16" and clip_dur <= 120.0)
+                    else None
+                )
+                hook_s = internal_hook["hook_start"] if internal_hook else None
+                hook_e = internal_hook["hook_end"] if internal_hook else None
 
-            # ASS subtitles if enabled
-            ass_file = None
-            if burn_captions and tdata:
-                ass_file = TEMP_DIR / f"clip_{clip.id}.ass"
-                generate_ass_subtitle_file(
-                    transcript=tdata,
-                    clip_start=clip.start_time,
-                    clip_end=clip.end_time,
-                    output_ass_path=ass_file,
-                    style_name=caption_style,
+                # ASS subtitles if enabled
+                ass_file = None
+                if burn_captions and tdata:
+                    ass_file = TEMP_DIR / f"clip_{clip.id}.ass"
+                    generate_ass_subtitle_file(
+                        transcript=tdata,
+                        clip_start=clip.start_time,
+                        clip_end=clip.end_time,
+                        output_ass_path=ass_file,
+                        style_name=caption_style,
+                        resolution=resolution,
+                        aspect_ratio=cur_ratio,
+                        hook_start=hook_s,
+                        hook_end=hook_e
+                    )
+
+                out_name = f"clip_{clip.id}.mp4"
+                out_path = CLIPS_DIR / out_name
+
+                base_pct = 5 + int((task_idx - 1) * budget_per_clip)
+
+                def render_cb(pct, msg):
+                    job.progress = min(98, base_pct + int((pct / 100.0) * budget_per_clip))
+                    cap_lbl = "with viral pop captions" if burn_captions else "clean"
+                    aspect_lbl = "16:9" if cur_ratio == "16:9" else "9:16"
+                    job.message = f"Rendering {aspect_lbl} {resolution} Clip #{task_idx}/{total_tasks} ({cap_lbl}): '{clip.title[:22]}'..."
+                    db.commit()
+
+                eff_framing = "fit" if cur_ratio == "16:9" else framing_mode
+                render_vertical_clip(
+                    source_video_path=video_path,
+                    output_clip_path=out_path,
+                    start_time=clip.start_time,
+                    end_time=clip.end_time,
+                    framing_mode=eff_framing,
+                    subtitle_ass_path=ass_file,
+                    progress_callback=render_cb,
                     resolution=resolution,
-                    aspect_ratio=aspect_ratio,
+                    burn_captions=burn_captions,
+                    aspect_ratio=cur_ratio,
                     hook_start=hook_s,
                     hook_end=hook_e
                 )
 
-            out_name = f"clip_{clip.id}.mp4"
-            out_path = CLIPS_DIR / out_name
-
-            base_pct = 5 + int((idx - 1) * budget_per_clip)
-
-            def render_cb(pct, msg):
-                job.progress = min(98, base_pct + int((pct / 100.0) * budget_per_clip))
-                cap_lbl = "with viral pop captions" if burn_captions else "clean"
-                aspect_lbl = "16:9" if aspect_ratio == "16:9" else "9:16"
-                job.message = f"Rendering {aspect_lbl} {resolution} Clip #{idx}/{total_clips} ({cap_lbl}): '{clip.title[:22]}'..."
+                clip.file_path = f"/media/clips/{out_name}"
+                clip.status = "ready"
                 db.commit()
-
-            render_vertical_clip(
-                source_video_path=video_path,
-                output_clip_path=out_path,
-                start_time=clip.start_time,
-                end_time=clip.end_time,
-                framing_mode=framing_mode,
-                subtitle_ass_path=ass_file,
-                progress_callback=render_cb,
-                resolution=resolution,
-                burn_captions=burn_captions,
-                aspect_ratio=aspect_ratio,
-                hook_start=hook_s,
-                hook_end=hook_e
-            )
-
-            clip.file_path = f"/media/clips/{out_name}"
-            clip.status = "ready"
-            db.commit()
-            mined_clips.append(clip)
+                mined_clips.append(clip)
 
         job.status = "completed"
         job.progress = 100
-        job.message = f"Success! Cut {len(mined_clips)} shorts ready to download & post!"
+        job.message = f"Success! Cut {len(mined_clips)} clips ready to download & post!"
         db.commit()
 
     except Exception as e:
@@ -1886,6 +1911,82 @@ def run_cut_selected_segments_worker(
             db.commit()
     finally:
         db.close()
+
+def run_sections_worker(video_id: int, job_id: str):
+    db = SessionLocal()
+    try:
+        video = db.query(Video).filter(Video.id == video_id).first()
+        job = db.query(Job).filter(Job.id == job_id).first()
+        if not video or not job:
+            return
+        t_file = Path(video.transcript_path) if video.transcript_path else (TRANSCRIPTS_DIR / f"{video.id}_transcript.json")
+        if not t_file.exists():
+            job.progress = 15
+            job.message = "Transcribing full video to separate into topical sections..."
+            db.commit()
+            source_video = UPLOADS_DIR / video.filename
+            audio_path = TEMP_DIR / f"{video.id}_audio.wav"
+            extract_audio(source_video, audio_path)
+            user_key = (video.user.gemini_api_key if video.user and video.user.gemini_api_key else None) or os.environ.get("GEMINI_API_KEY")
+            tdata = transcribe_audio_file(audio_path, model_size="tiny", api_key=user_key)
+            with open(t_file, "w", encoding="utf-8") as f:
+                json.dump(tdata, f, indent=2, ensure_ascii=False)
+            video.transcript_path = str(t_file)
+            video.status = "transcribed"
+            db.commit()
+        else:
+            with open(t_file, "r", encoding="utf-8") as f:
+                tdata = json.load(f)
+
+        job.progress = 75
+        job.message = "AI separating sermon/video into topical chapters..."
+        db.commit()
+        user_gemini_key = (video.user.gemini_api_key if video.user and video.user.gemini_api_key else None) or os.environ.get("GEMINI_API_KEY")
+        preferred_model = (video.user.gemini_model if video.user and video.user.gemini_model else None) or os.environ.get("GEMINI_MODEL") or "gemini-flash-lite-latest"
+        sections = extract_video_sections(tdata, api_key=user_gemini_key, preferred_model=preferred_model)
+        job.details = json.dumps(sections)
+        job.status = "completed"
+        job.progress = 100
+        job.message = f"Separated video into {len(sections)} topical sections!"
+        db.commit()
+    except Exception as e:
+        logger.error(f"Sections worker failed: {e}", exc_info=True)
+        job = db.query(Job).filter(Job.id == job_id).first()
+        if job:
+            job.status = "failed"
+            job.message = f"Section analysis error: {str(e)}"
+            db.commit()
+    finally:
+        db.close()
+
+@router.post("/{video_id}/sections")
+def get_video_topic_sections(
+    video_id: int,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db)
+):
+    video = db.query(Video).filter(Video.id == video_id).first()
+    if not video:
+        raise HTTPException(status_code=404, detail="Video not found")
+
+    t_file = Path(video.transcript_path) if video.transcript_path else (TRANSCRIPTS_DIR / f"{video.id}_transcript.json")
+    if t_file.exists():
+        with open(t_file, "r", encoding="utf-8") as f:
+            tdata = json.load(f)
+        t_dur = float(tdata.get("duration", 0.0) or 0.0)
+        v_dur = float(video.duration_seconds or 0.0)
+        if not (v_dur > 30.0 and t_dur < (v_dur * 0.20)):
+            user_gemini_key = (video.user.gemini_api_key if video.user and video.user.gemini_api_key else None) or os.environ.get("GEMINI_API_KEY")
+            preferred_model = (video.user.gemini_model if video.user and video.user.gemini_model else None) or os.environ.get("GEMINI_MODEL") or "gemini-flash-lite-latest"
+            sections = extract_video_sections(tdata, api_key=user_gemini_key, preferred_model=preferred_model)
+            return {"status": "completed", "progress": 100, "sections": sections, "total": len(sections)}
+
+    job_id = f"job_sec_{uuid.uuid4().hex[:12]}"
+    job = Job(id=job_id, job_type="video_sections", status="running", progress=5, message="Separating video into topical sections...", details=None)
+    db.add(job)
+    db.commit()
+    background_tasks.add_task(run_sections_worker, video_id=video_id, job_id=job_id)
+    return {"status": "queued", "job_id": job_id}
 
 @router.post("/{video_id}/cut-segments")
 def cut_selected_video_segments(

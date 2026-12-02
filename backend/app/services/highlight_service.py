@@ -681,3 +681,139 @@ def find_best_internal_hook(
     if best_hook and best_score >= 10.0:
         return best_hook
     return None
+
+
+def extract_video_sections(
+    transcript: Dict[str, Any],
+    api_key: Optional[str] = None,
+    preferred_model: str = "gemini-flash-lite-latest"
+) -> List[Dict[str, Any]]:
+    """
+    Topical Section / Chapter Splitter:
+    Separates a full sermon or teaching video into distinct, sequential topical sections
+    (e.g., 'What Is Money', '5 Ways to Make Money', '5 Ways to Keep Money', 'How Money Grows').
+    Users can then cut whole sections as standalone 16:9/9:16 videos OR mine N reels from any section.
+    """
+    segments = transcript.get("segments", [])
+    if not segments:
+        return []
+
+    total_dur = float(transcript.get("duration") or segments[-1].get("end", 0.0) or 0.0)
+
+    if api_key and api_key.strip():
+        # Sample/condense transcript into ~30-second blocks if very long so it fits cleanly in prompt
+        lines = []
+        bucket_text = []
+        bucket_start = float(segments[0].get("start", 0.0))
+        for seg in segments:
+            s_start = float(seg.get("start", 0.0))
+            s_end = float(seg.get("end", s_start))
+            bucket_text.append(str(seg.get("text", "")).strip())
+            if (s_end - bucket_start) >= 20.0 or seg is segments[-1]:
+                lines.append(f"[{round(bucket_start, 1)}s - {round(s_end, 1)}s]: {' '.join(bucket_text)}")
+                bucket_text = []
+                bucket_start = s_end
+        condensed = "\n".join(lines)
+
+        prompt = f"""You are an expert sermon & educational video producer.
+Analyze this timestamped transcript (total duration: {round(total_dur, 1)}s) and separate the video into its distinct, sequential TOPICAL SECTIONS / CHAPTERS (typically 3 to 10 sections depending on how many distinct points or sub-topics the speaker teaches — e.g., "What Is Money", "5 Ways to Make Money", "5 Ways to Keep Money", "How Your Money Can Grow").
+
+RULES:
+1. Cover the main teachings sequentially from start to finish with NO overlaps.
+2. Each section should represent one complete point, sub-topic, or teaching block (minimum ~30s each).
+3. Give each section a clear, descriptive chapter title (3-8 words) and a 1-sentence topic summary.
+
+Transcript:
+{condensed}
+
+Return strictly a valid JSON array:
+[
+  {{
+    "title": "Clear Topical Section Title",
+    "topic_summary": "1-sentence summary of what is taught in this section",
+    "start_time": 0.0,
+    "end_time": 180.0
+  }}
+]"""
+
+        headers = {"Content-Type": "application/json"}
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "temperature": 0.25,
+                "maxOutputTokens": 4096
+            }
+        }
+        models_to_try = [
+            preferred_model or "gemini-flash-lite-latest",
+            "gemini-flash-lite-latest",
+            "gemini-2.5-flash",
+            "gemini-flash-latest"
+        ]
+        seen = set()
+        for model_name in [m for m in models_to_try if not (m in seen or seen.add(m))]:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key.strip()}"
+            try:
+                res = requests.post(url, headers=headers, json=payload, timeout=60)
+                if res.status_code != 200:
+                    continue
+                raw_txt = res.json()["candidates"][0]["content"]["parts"][0]["text"]
+                parsed = json.loads(raw_txt)
+                if isinstance(parsed, list) and len(parsed) > 0:
+                    sections = []
+                    for idx, item in enumerate(parsed):
+                        st = max(0.0, float(item.get("start_time", 0.0)))
+                        en = min(total_dur, float(item.get("end_time", st + 60.0))) if total_dur > 0 else float(item.get("end_time", st + 60.0))
+                        if en <= st + 5.0:
+                            continue
+                        matched = [s for s in segments if float(s.get("end", 0)) > st and float(s.get("start", 0)) < en]
+                        full_txt = " ".join(str(s.get("text", "")).strip() for s in matched[:12]).strip()
+                        sections.append({
+                            "id": f"sec_{idx}",
+                            "title": f"[{format_time_label(st)}] {item.get('title', f'Section {idx + 1}')}",
+                            "start_time": round(st, 2),
+                            "end_time": round(en, 2),
+                            "duration": round(en - st, 2),
+                            "score": 95,
+                            "reason": item.get("topic_summary", "Topical teaching section"),
+                            "text": full_txt or item.get("topic_summary", ""),
+                            "method": f"sections_{model_name}"
+                        })
+                    if sections:
+                        sections.sort(key=lambda x: x["start_time"])
+                        return sections
+            except Exception as e:
+                logger.warning(f"Section extraction failed with {model_name}: {e}")
+                continue
+
+    # Rule-based fallback: partition into 3-6 minute cohesive sections at sentence boundaries
+    target_secs = max(2, min(8, int(round(total_dur / 240.0)) or 3))
+    approx_len = max(45.0, total_dur / target_secs)
+    sections = []
+    cur_start = float(segments[0].get("start", 0.0))
+    cur_segs = []
+
+    for seg in segments:
+        cur_segs.append(seg)
+        cur_end = float(seg.get("end", cur_start))
+        txt = str(seg.get("text", "")).strip()
+        is_end_sentence = txt.endswith((".", "!", "?"))
+        if ((cur_end - cur_start) >= approx_len and is_end_sentence) or (seg is segments[-1]):
+            combined = " ".join(str(s.get("text", "")).strip() for s in cur_segs[:10]).strip()
+            title_txt = clean_title_from_text(combined)
+            sections.append({
+                "id": f"sec_{len(sections)}",
+                "title": f"[{format_time_label(cur_start)}] Part {len(sections) + 1}: {title_txt}",
+                "start_time": round(cur_start, 2),
+                "end_time": round(cur_end, 2),
+                "duration": round(cur_end - cur_start, 2),
+                "score": 90,
+                "reason": f"Section {len(sections) + 1} ({format_time_label(cur_start)} - {format_time_label(cur_end)})",
+                "text": combined,
+                "method": "sections_rule_based"
+            })
+            cur_start = cur_end
+            cur_segs = []
+
+    return sections

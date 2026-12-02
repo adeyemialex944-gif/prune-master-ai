@@ -282,7 +282,7 @@ export default function App() {
   const [minDuration, setMinDuration] = useState<number>(30)
   const [maxDuration, setMaxDuration] = useState<number>(60)
   const [resolution, setResolution] = useState<'1080p' | '720p' | '480p'>('1080p')
-  const [aspectRatio, setAspectRatio] = useState<'9:16' | '16:9'>('9:16')
+  const [aspectRatio, setAspectRatio] = useState<'9:16' | '16:9' | 'both'>('9:16')
   const [burnCaptions, setBurnCaptions] = useState<boolean>(true)
   const [captionStyle, setCaptionStyle] = useState<string>('word_red')
   const [timelineStrategy, setTimelineStrategy] = useState<'timeline_balanced' | 'top_peaks'>('top_peaks')
@@ -502,6 +502,9 @@ export default function App() {
   const [analysisProgress, setAnalysisProgress] = useState<number>(0)
   const [analysisMessage, setAnalysisMessage] = useState<string>('')
   const [discoveredMoments, setDiscoveredMoments] = useState<HighlightCandidate[]>([])
+  const [discoveredSections, setDiscoveredSections] = useState<HighlightCandidate[]>([])
+  const [isSeparatingSections, setIsSeparatingSections] = useState<boolean>(false)
+  const [activeSectionLabel, setActiveSectionLabel] = useState<string | null>(null)
   const [selectedMomentIds, setSelectedMomentIds] = useState<{ [candId: string]: boolean }>({})
   const [isCuttingSelectedMoments, setIsCuttingSelectedMoments] = useState<boolean>(false)
   const [cutSegmentsJob, setCutSegmentsJob] = useState<ActiveJobState | null>(null)
@@ -1607,6 +1610,165 @@ export default function App() {
       setSelectedBatchVideoIds([])
     } else {
       setSelectedBatchVideoIds(videos.map(v => v.id))
+    }
+  }
+
+  // Separate Video into Topical Sections / Chapters
+  const handleSeparateSections = async (video: VideoItem) => {
+    setAnalyzingVideo(video)
+    setIsSeparatingSections(true)
+    setIsAnalyzingVideo(true)
+    setAnalysisProgress(15)
+    setAnalysisMessage('Separating video into distinct topical sections...')
+    setDiscoveredSections([])
+    setActiveSectionLabel(null)
+
+    try {
+      const res = await fetch(`/api/videos/${video.id}/sections`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...getAuthHeaders() }
+      })
+      if (!res.ok) throw new Error(`Section separation failed (${res.status})`)
+      const data = await res.json()
+
+      if (data.status === 'completed' && Array.isArray(data.sections)) {
+        setDiscoveredSections(data.sections)
+        setIsSeparatingSections(false)
+        setIsAnalyzingVideo(false)
+        setAnalysisProgress(100)
+        setAnalysisMessage(`Separated into ${data.sections.length} topical sections!`)
+        return
+      }
+
+      if (data.job_id) {
+        const jobId = data.job_id
+        const pollTimer = setInterval(async () => {
+          try {
+            const jRes = await fetch(`/api/jobs/${jobId}`)
+            if (jRes.ok) {
+              const jData = await jRes.json()
+              setAnalysisProgress(jData.progress || 20)
+              setAnalysisMessage(jData.message || 'Separating video into topical sections...')
+              if (jData.status === 'completed') {
+                clearInterval(pollTimer)
+                setIsSeparatingSections(false)
+                setIsAnalyzingVideo(false)
+                setAnalysisProgress(100)
+                if (jData.details) {
+                  try { setDiscoveredSections(JSON.parse(jData.details)) } catch {}
+                }
+              } else if (jData.status === 'failed' || jData.status === 'interrupted') {
+                clearInterval(pollTimer)
+                setIsSeparatingSections(false)
+                setIsAnalyzingVideo(false)
+                setAnalysisMessage(`Section error: ${jData.message}`)
+              }
+            }
+          } catch {}
+        }, 1200)
+      }
+    } catch (err: any) {
+      setIsSeparatingSections(false)
+      setIsAnalyzingVideo(false)
+      alert(`Error separating sections: ${err.message}`)
+    }
+  }
+
+  // Mine N Reels Strictly from Inside a Chosen Topical Section
+  const handleAnalyzeSectionReels = async (section: HighlightCandidate) => {
+    if (!analyzingVideo) return
+    setIsAnalyzingVideo(true)
+    setAnalysisProgress(25)
+    setAnalysisMessage(`Mining ${clipCount} reels from "${section.title}"...`)
+    setActiveSectionLabel(section.title)
+    setDiscoveredMoments([])
+    setSelectedMomentIds({})
+    setActiveMomentPreview(null)
+
+    try {
+      const res = await fetch(`/api/videos/${analyzingVideo.id}/analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+        body: JSON.stringify({
+          clip_count: clipCount,
+          lab_mode: labMode,
+          min_duration: minDuration,
+          max_duration: maxDuration,
+          timeline_strategy: timelineStrategy,
+          section_start: section.start_time,
+          section_end: section.end_time
+        })
+      })
+      if (!res.ok) throw new Error(`Section reel mining failed (${res.status})`)
+      const data = await res.json()
+      if (data.status === 'completed' && Array.isArray(data.highlights)) {
+        setDiscoveredMoments(data.highlights)
+        const sel: { [id: string]: boolean } = {}
+        data.highlights.forEach((h: HighlightCandidate) => { sel[h.id] = true })
+        setSelectedMomentIds(sel)
+        if (data.highlights.length > 0) setActiveMomentPreview(data.highlights[0])
+      }
+    } catch (err: any) {
+      alert(`Error mining section reels: ${err.message}`)
+    } finally {
+      setIsAnalyzingVideo(false)
+      setAnalysisProgress(100)
+    }
+  }
+
+  // Cut an Entire Topical Section Out Alone (in 9:16, 16:9, or Both)
+  const handleCutSingleSection = async (section: HighlightCandidate, overrideRatio?: '9:16' | '16:9' | 'both') => {
+    if (!analyzingVideo) return
+    const targetRatio = overrideRatio || aspectRatio
+    setIsCuttingSelectedMoments(true)
+    try {
+      const res = await fetch(`/api/videos/${analyzingVideo.id}/cut-segments`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+        body: JSON.stringify({
+          segments: [{
+            title: section.title,
+            start_time: section.start_time,
+            end_time: section.end_time,
+            score: section.score || 95,
+            reason: section.reason,
+            text: section.text
+          }],
+          framing_mode: framingMode,
+          burn_captions: burnCaptions,
+          caption_style: captionStyle,
+          resolution: resolution,
+          aspect_ratio: targetRatio
+        })
+      })
+      if (!res.ok) throw new Error(`Cut section failed (${res.status})`)
+      const data = await res.json()
+      if (data.job_id) {
+        const jobId = data.job_id
+        setCutSegmentsJob({ jobId, status: 'running', progress: 5, message: `Cutting section "${section.title}" (${targetRatio})...` })
+        const pollInterval = setInterval(async () => {
+          try {
+            const jRes = await fetch(`/api/jobs/${jobId}`)
+            if (jRes.ok) {
+              const jData = await jRes.json()
+              setCutSegmentsJob({ jobId, status: jData.status, progress: jData.progress || 5, message: jData.message || 'Cutting section...' })
+              if (jData.status === 'completed') {
+                clearInterval(pollInterval)
+                setIsCuttingSelectedMoments(false)
+                loadClips()
+                checkHealth()
+                fetchTrialStatus()
+              } else if (jData.status === 'failed' || jData.status === 'interrupted') {
+                clearInterval(pollInterval)
+                setIsCuttingSelectedMoments(false)
+              }
+            }
+          } catch {}
+        }, 1200)
+      }
+    } catch (err: any) {
+      setIsCuttingSelectedMoments(false)
+      alert(`Error cutting section: ${err.message}`)
     }
   }
 
@@ -4015,9 +4177,22 @@ export default function App() {
                                     {v.duration_seconds > 0 ? formatSecsAndMins(Math.round(v.duration_seconds)) : 'Video'}
                                   </span>
                                 </div>
-                                <span className="text-[10px] px-2 py-0.5 rounded bg-purple-900/60 text-purple-200 border border-purple-700/60 font-semibold shrink-0">
-                                  🔍 Analyze
-                                </span>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <span className="text-[10px] px-2 py-0.5 rounded bg-purple-900/60 text-purple-200 border border-purple-700/60 font-semibold">
+                                    🔍 Analyze
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      handleSeparateSections(v)
+                                    }}
+                                    className="text-[10px] px-2 py-0.5 rounded bg-emerald-900/60 hover:bg-emerald-800 text-emerald-200 border border-emerald-700/60 font-semibold cursor-pointer"
+                                    title="Separate video into topical chapters/sections"
+                                  >
+                                    📚 Sections
+                                  </button>
+                                </div>
                               </button>
                             )
                           })}
@@ -4191,10 +4366,10 @@ export default function App() {
                       <label className="text-xs font-semibold text-zinc-300 flex items-center justify-between">
                         <span>Aspect Ratio</span>
                         <span className="text-[10px] text-purple-400 font-mono font-medium">
-                          {aspectRatio === '9:16' ? '9:16 Vertical' : '16:9 Landscape'}
+                          {aspectRatio === 'both' ? '9:16 + 16:9 Both' : aspectRatio === '9:16' ? '9:16 Vertical' : '16:9 Landscape'}
                         </span>
                       </label>
-                      <div className="grid grid-cols-2 gap-2 text-xs">
+                      <div className="grid grid-cols-3 gap-1.5 text-xs">
                         <button
                           type="button"
                           onClick={() => setAspectRatio('9:16')}
@@ -4205,7 +4380,7 @@ export default function App() {
                           }`}
                         >
                           <span className="block font-semibold text-xs mb-0.5">📱 9:16</span>
-                          <span className="text-[9px] text-zinc-500 block leading-tight">Reels / Shorts / TikTok</span>
+                          <span className="text-[9px] text-zinc-500 block leading-tight">Shorts / Reels</span>
                         </button>
                         <button
                           type="button"
@@ -4217,7 +4392,19 @@ export default function App() {
                           }`}
                         >
                           <span className="block font-semibold text-xs mb-0.5">🖥️ 16:9</span>
-                          <span className="text-[9px] text-zinc-500 block leading-tight">YouTube / Widescreen</span>
+                          <span className="text-[9px] text-zinc-500 block leading-tight">Landscape</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setAspectRatio('both')}
+                          className={`p-2 rounded-lg border text-left transition-all ${
+                            aspectRatio === 'both'
+                              ? 'bg-emerald-950/50 border-emerald-500/70 text-emerald-300 font-medium'
+                              : 'bg-[#121218] border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          <span className="block font-semibold text-xs mb-0.5">🔥 Both</span>
+                          <span className="text-[9px] text-zinc-500 block leading-tight">9:16 + 16:9</span>
                         </button>
                       </div>
                     </div>
@@ -4662,6 +4849,62 @@ export default function App() {
                     <span>1. Speech Transcription & Cadence Analysis (Whisper AI)</span>
                     <span>2. Climax & Viral Hook Discovery (Gemini AI)</span>
                     <span>3. Zero Scene Repetition Guarantee</span>
+                  </div>
+                </div>
+              )}
+
+              {/* STAGE 2A-SECTIONS: SEPARATED TOPICAL SECTIONS / CHAPTERS */}
+              {discoveredSections.length > 0 && (
+                <div className="p-5 rounded-2xl border-2 border-emerald-500/40 bg-[#0f1419] shadow-xl space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-zinc-800 pb-3">
+                    <div>
+                      <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-emerald-950 text-emerald-300 border border-emerald-700/60 font-bold uppercase tracking-wider">
+                        📚 Topic Sections Separated ({discoveredSections.length} Chapters)
+                      </span>
+                      <h4 className="text-base font-bold text-white mt-1">
+                        Cut Whole Sections (16:9 / 9:16 / Both) or Mine {clipCount} Reels from Any Section
+                      </h4>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setDiscoveredSections([])}
+                      className="text-xs text-zinc-400 hover:text-zinc-200 px-2.5 py-1 rounded bg-zinc-800/80 self-start"
+                    >
+                      Hide Sections
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {discoveredSections.map((sec) => (
+                      <div key={sec.id} className="p-3.5 rounded-xl bg-[#151822] border border-zinc-800 hover:border-emerald-500/50 transition-all space-y-2.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <h5 className="text-xs font-bold text-white">{sec.title}</h5>
+                            <span className="text-[10px] font-mono text-emerald-400">
+                              {formatSecsAndMins(Math.round(sec.start_time))} &rarr; {formatSecsAndMins(Math.round(sec.end_time))} ({Math.round(sec.duration)}s)
+                            </span>
+                          </div>
+                        </div>
+                        <p className="text-[11px] text-zinc-400 line-clamp-2">{sec.reason}</p>
+                        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                          <button
+                            type="button"
+                            disabled={isCuttingSelectedMoments}
+                            onClick={() => handleCutSingleSection(sec, aspectRatio)}
+                            className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-[11px] font-bold transition-all cursor-pointer"
+                          >
+                            ✂️ Cut Section ({aspectRatio === 'both' ? '9:16+16:9' : aspectRatio})
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isAnalyzingVideo}
+                            onClick={() => handleAnalyzeSectionReels(sec)}
+                            className="px-2.5 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white text-[11px] font-bold transition-all cursor-pointer"
+                          >
+                            🎯 Cut {clipCount} Reels from Section
+                          </button>
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 </div>
               )}
