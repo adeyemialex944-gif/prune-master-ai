@@ -505,6 +505,13 @@ export default function App() {
   const [discoveredSections, setDiscoveredSections] = useState<HighlightCandidate[]>([])
   const [isSeparatingSections, setIsSeparatingSections] = useState<boolean>(false)
   const [activeSectionLabel, setActiveSectionLabel] = useState<string | null>(null)
+  // Interactive Transcript-to-Cut Selector State
+  const [transcriptSelectorVideo, setTranscriptSelectorVideo] = useState<VideoItem | null>(null)
+  const [transcriptSelectorSegments, setTranscriptSelectorSegments] = useState<Array<{ id?: number; start: number; end: number; text: string }>>([])
+  const [isLoadingTranscriptSelector, setIsLoadingTranscriptSelector] = useState<boolean>(false)
+  const [transcriptSelectorSearch, setTranscriptSelectorSearch] = useState<string>('')
+  const [selStartIdx, setSelStartIdx] = useState<number | null>(null)
+  const [selEndIdx, setSelEndIdx] = useState<number | null>(null)
   const [selectedMomentIds, setSelectedMomentIds] = useState<{ [candId: string]: boolean }>({})
   const [isCuttingSelectedMoments, setIsCuttingSelectedMoments] = useState<boolean>(false)
   const [cutSegmentsJob, setCutSegmentsJob] = useState<ActiveJobState | null>(null)
@@ -1770,6 +1777,116 @@ export default function App() {
       setIsCuttingSelectedMoments(false)
       alert(`Error cutting section: ${err.message}`)
     }
+  }
+
+  // Load Transcript Directly for Interactive Click-to-Cut Selection
+  const loadTranscriptForCut = async (video: VideoItem) => {
+    setAnalyzingVideo(video)
+    setTranscriptSelectorVideo(video)
+    setIsLoadingTranscriptSelector(true)
+    setTranscriptSelectorSegments([])
+    setSelStartIdx(null)
+    setSelEndIdx(null)
+    setTranscriptSelectorSearch('')
+
+    const fetchExisting = async () => {
+      const r = await fetch(`/api/videos/${video.id}/transcript`, { headers: getAuthHeaders() })
+      if (r.ok) {
+        const d = await r.json()
+        if (Array.isArray(d.segments) && d.segments.length > 0) {
+          setTranscriptSelectorSegments(d.segments)
+          setIsLoadingTranscriptSelector(false)
+          return true
+        }
+      }
+      return false
+    }
+
+    try {
+      if (await fetchExisting()) return
+
+      // Not transcribed yet -> trigger transcription and wait
+      setIsAnalyzingVideo(true)
+      setAnalysisProgress(15)
+      setAnalysisMessage('Transcribing video so you can select the exact part from the transcript...')
+      const tRes = await fetch(`/api/videos/${video.id}/transcribe?model_size=tiny`, {
+        method: 'POST',
+        headers: getAuthHeaders()
+      })
+      if (!tRes.ok) throw new Error(`Transcription start failed (${tRes.status})`)
+      const jobData = await tRes.json()
+      if (jobData.id) {
+        const pollTimer = setInterval(async () => {
+          try {
+            const jr = await fetch(`/api/jobs/${jobData.id}`)
+            if (jr.ok) {
+              const jd = await jr.json()
+              setAnalysisProgress(jd.progress || 25)
+              setAnalysisMessage(jd.message || 'Transcribing speech...')
+              if (jd.status === 'completed') {
+                clearInterval(pollTimer)
+                setIsAnalyzingVideo(false)
+                await fetchExisting()
+              } else if (jd.status === 'failed' || jd.status === 'interrupted') {
+                clearInterval(pollTimer)
+                setIsAnalyzingVideo(false)
+                setIsLoadingTranscriptSelector(false)
+              }
+            }
+          } catch {}
+        }, 1200)
+      } else {
+        setIsAnalyzingVideo(false)
+        setIsLoadingTranscriptSelector(false)
+      }
+    } catch (err: any) {
+      setIsAnalyzingVideo(false)
+      setIsLoadingTranscriptSelector(false)
+      alert(`Error loading transcript: ${err.message}`)
+    }
+  }
+
+  const handleCutTranscriptRange = async () => {
+    if (!transcriptSelectorVideo || selStartIdx === null) return
+    const lo = Math.min(selStartIdx, selEndIdx ?? selStartIdx)
+    const hi = Math.max(selStartIdx, selEndIdx ?? selStartIdx)
+    const chosenSegs = transcriptSelectorSegments.slice(lo, hi + 1)
+    if (chosenSegs.length === 0) return
+
+    const st = chosenSegs[0].start
+    const en = chosenSegs[chosenSegs.length - 1].end
+    const titleSnippet = chosenSegs[0].text.split(/\s+/).slice(0, 6).join(' ')
+    await handleCutSingleSection({
+      id: `tr_${lo}_${hi}`,
+      title: titleSnippet || 'Selected Transcript Clip',
+      start_time: st,
+      end_time: en,
+      duration: Math.max(1, en - st),
+      score: 98,
+      reason: 'Selected directly from transcript',
+      text: chosenSegs.map(s => s.text).join(' '),
+      method: 'transcript_selection'
+    }, aspectRatio)
+  }
+
+  const handleMineTranscriptRange = async () => {
+    if (!transcriptSelectorVideo || selStartIdx === null) return
+    const lo = Math.min(selStartIdx, selEndIdx ?? selStartIdx)
+    const hi = Math.max(selStartIdx, selEndIdx ?? selStartIdx)
+    const chosenSegs = transcriptSelectorSegments.slice(lo, hi + 1)
+    if (chosenSegs.length === 0) return
+
+    await handleAnalyzeSectionReels({
+      id: `tr_mine_${lo}_${hi}`,
+      title: chosenSegs[0].text.split(/\s+/).slice(0, 6).join(' ') || 'Selected Transcript Range',
+      start_time: chosenSegs[0].start,
+      end_time: chosenSegs[chosenSegs.length - 1].end,
+      duration: Math.max(1, chosenSegs[chosenSegs.length - 1].end - chosenSegs[0].start),
+      score: 98,
+      reason: 'Transcript range',
+      text: chosenSegs.map(s => s.text).join(' '),
+      method: 'transcript_range'
+    })
   }
 
   // 1-Click Long-Form Sermon Highlight Cutter (10m, 15m, 20m)
@@ -4807,6 +4924,21 @@ export default function App() {
                     <div className="flex items-center gap-2 flex-wrap">
                       <button
                         type="button"
+                        disabled={isLoadingTranscriptSelector || isAnalyzingVideo}
+                        onClick={() => {
+                          const targetVid = analyzingVideo || videos[0]
+                          if (!targetVid) {
+                            alert('Please upload a video or select one from your library first!')
+                            return
+                          }
+                          loadTranscriptForCut(targetVid)
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-cyan-700 hover:bg-cyan-600 disabled:opacity-50 text-white text-xs font-bold transition-all cursor-pointer shadow"
+                      >
+                        {isLoadingTranscriptSelector ? '⏳ Loading Transcript...' : '📜 Transcript & Pick Part'}
+                      </button>
+                      <button
+                        type="button"
                         disabled={isSeparatingSections || isAnalyzingVideo}
                         onClick={() => {
                           const targetVid = analyzingVideo || videos[0]
@@ -4976,6 +5108,123 @@ export default function App() {
                     <span>1. Speech Transcription & Cadence Analysis (Whisper AI)</span>
                     <span>2. Climax & Viral Hook Discovery (Gemini AI)</span>
                     <span>3. Zero Scene Repetition Guarantee</span>
+                  </div>
+                </div>
+              )}
+
+              {/* STAGE 2A-TRANSCRIPT: INTERACTIVE TRANSCRIPT-TO-CUT SELECTOR */}
+              {transcriptSelectorVideo && transcriptSelectorSegments.length > 0 && (
+                <div className="p-5 rounded-2xl border-2 border-cyan-500/50 bg-[#0d1218] shadow-xl space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-zinc-800 pb-3">
+                    <div>
+                      <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-cyan-950 text-cyan-300 border border-cyan-700/60 font-bold uppercase tracking-wider">
+                        📜 Interactive Transcript Cutter ({transcriptSelectorSegments.length} Sentences)
+                      </span>
+                      <h4 className="text-base font-bold text-white mt-1">
+                        Select Exact Part from Transcript to Cut — {transcriptSelectorVideo.original_name}
+                      </h4>
+                      <p className="text-[11px] text-zinc-400">
+                        Click <strong className="text-cyan-300">Set Start</strong> on where you want to begin and <strong className="text-purple-300">Set End</strong> on where you want to stop.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setTranscriptSelectorSegments([])}
+                      className="text-xs text-zinc-400 hover:text-zinc-200 px-2.5 py-1 rounded bg-zinc-800/80 self-start"
+                    >
+                      Close Transcript
+                    </button>
+                  </div>
+
+                  {/* Search + Selection Summary Bar */}
+                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                    <input
+                      type="text"
+                      value={transcriptSelectorSearch}
+                      onChange={(e) => setTranscriptSelectorSearch(e.target.value)}
+                      placeholder="Search words, scriptures, or topic in transcript..."
+                      className="flex-1 bg-[#141923] border border-zinc-700/80 rounded-xl px-3 py-2 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-cyan-500"
+                    />
+                    {selStartIdx !== null && (
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-xs font-mono px-2.5 py-1.5 rounded-lg bg-cyan-950/80 text-cyan-200 border border-cyan-700/60">
+                          {formatSecsAndMins(Math.round(transcriptSelectorSegments[Math.min(selStartIdx, selEndIdx ?? selStartIdx)].start))} &rarr; {formatSecsAndMins(Math.round(transcriptSelectorSegments[Math.max(selStartIdx, selEndIdx ?? selStartIdx)].end))} ({Math.round(transcriptSelectorSegments[Math.max(selStartIdx, selEndIdx ?? selStartIdx)].end - transcriptSelectorSegments[Math.min(selStartIdx, selEndIdx ?? selStartIdx)].start)}s)
+                        </span>
+                        <button
+                          type="button"
+                          disabled={isCuttingSelectedMoments}
+                          onClick={handleCutTranscriptRange}
+                          className="px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
+                        >
+                          ✂️ Cut Selected Part ({aspectRatio === 'both' ? '9:16+16:9' : aspectRatio})
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isAnalyzingVideo}
+                          onClick={handleMineTranscriptRange}
+                          className="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
+                        >
+                          🎯 Cut {clipCount} Reels from Selection
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Scrollable Sentence List */}
+                  <div className="max-h-72 overflow-y-auto space-y-1.5 pr-1">
+                    {transcriptSelectorSegments.map((seg, idx) => {
+                      if (transcriptSelectorSearch.trim() && !seg.text.toLowerCase().includes(transcriptSelectorSearch.toLowerCase())) {
+                        return null
+                      }
+                      const lo = selStartIdx !== null ? Math.min(selStartIdx, selEndIdx ?? selStartIdx) : -1
+                      const hi = selStartIdx !== null ? Math.max(selStartIdx, selEndIdx ?? selStartIdx) : -1
+                      const isInRange = lo >= 0 && idx >= lo && idx <= hi
+                      const isStart = idx === lo
+                      const isEnd = idx === hi
+                      return (
+                        <div
+                          key={seg.id ?? idx}
+                          className={`p-2.5 rounded-xl border text-xs flex items-start justify-between gap-3 transition-all ${
+                            isInRange
+                              ? 'bg-cyan-950/50 border-cyan-500/70 text-white'
+                              : 'bg-[#141720] border-zinc-800/80 text-zinc-300 hover:border-zinc-700'
+                          }`}
+                        >
+                          <div className="flex-1 min-w-0">
+                            <span className="text-[10px] font-mono text-cyan-400 mr-2">
+                              [{formatSecsAndMins(Math.round(seg.start))}]
+                            </span>
+                            <span className="leading-relaxed">{seg.text}</span>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelStartIdx(idx)
+                                if (selEndIdx !== null && selEndIdx < idx) setSelEndIdx(idx)
+                              }}
+                              className={`px-2 py-1 rounded text-[10px] font-bold cursor-pointer ${
+                                isStart ? 'bg-cyan-500 text-black' : 'bg-zinc-800 hover:bg-cyan-700 text-zinc-300 hover:text-white'
+                              }`}
+                            >
+                              {isStart ? '✓ Start' : 'Start'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (selStartIdx === null) setSelStartIdx(idx)
+                                setSelEndIdx(idx)
+                              }}
+                              className={`px-2 py-1 rounded text-[10px] font-bold cursor-pointer ${
+                                isEnd ? 'bg-purple-500 text-white' : 'bg-zinc-800 hover:bg-purple-700 text-zinc-300 hover:text-white'
+                              }`}
+                            >
+                              {isEnd ? '✓ End' : 'End'}
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    })}
                   </div>
                 </div>
               )}
