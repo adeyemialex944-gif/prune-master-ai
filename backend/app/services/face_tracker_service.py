@@ -62,7 +62,9 @@ def analyze_speaker_face_tracking(
     target_w: int = 1080,
     target_h: int = 1920,
     crop_x_percent: Optional[float] = None,
-    framing_mode: str = "smart_face"
+    framing_mode: str = "smart_face",
+    track_target: str = "head",
+    subject_size_lock: bool = False
 ) -> Dict[str, Any]:
     """
     CinemaTrack 3.0: Broadcast-Grade Sermon & Active Speaker Steadicam Engine.
@@ -369,15 +371,45 @@ def analyze_speaker_face_tracking(
 
         # Second pass: track nearest foreground face to temporal trajectory (prevents background jumps)
         tracked_xs: List[int] = []
+        tracked_ys: List[int] = []
+        tracked_hs: List[int] = []
         prev_x = anchor_x
         for obs in observations:
-            # Prefer a face close to the ongoing trajectory unless another face has overwhelming score
             best_f = min(
                 obs["faces"],
                 key=lambda f: abs(f["center_x"] - prev_x) - (f["score"] * 4.0)
             )
             prev_x = best_f["center_x"]
             tracked_xs.append(prev_x)
+            tracked_ys.append(best_f["center_y"])
+            tracked_hs.append(best_f["h"])
+
+        # Subject Size Locking + Crop Compensation (Camera Tracking V16+ style)
+        crop_y = 0
+        if subject_size_lock and tracked_hs:
+            median_face_h = float(np.median(tracked_hs))
+            face_ratio = median_face_h / max(1.0, float(orig_h))
+            if 0.03 < face_ratio < 0.14:
+                # Lock subject size cleanly by zooming crop box (up to 1.38x)
+                zoom_h = max(int(orig_h * 0.72), int(median_face_h / 0.15))
+                zoom_h = min(orig_h, zoom_h)
+                if zoom_h % 2 != 0:
+                    zoom_h -= 1
+                zoom_w = int(zoom_h * 9 / 16)
+                if zoom_w % 2 != 0:
+                    zoom_w -= 1
+                if zoom_w <= orig_w and zoom_h < orig_h:
+                    crop_h = zoom_h
+                    crop_w = zoom_w
+                    max_x = max(0, orig_w - crop_w)
+                    # Center vertically on head (or upper body if track_target == 'body')
+                    median_face_y = float(np.median(tracked_ys))
+                    target_y_ratio = 0.28 if track_target == "head" else 0.22
+                    ideal_y = int(median_face_y - (crop_h * target_y_ratio))
+                    crop_y = max(0, min(orig_h - crop_h, ideal_y))
+                    if crop_y % 2 != 0:
+                        crop_y -= 1
+                    logger.info(f"CameraTrack Subject Size Lock: zoomed {orig_h}p -> {crop_w}x{crop_h} @ y={crop_y}")
 
         # Temporal median smoothing (5-point window) wipes out single-frame outlier jumps
         smooth_face_xs = _median_smooth_xs(tracked_xs, window=5)
@@ -403,11 +435,12 @@ def analyze_speaker_face_tracking(
 
         spread_x = max(all_face_xs) - min(all_face_xs) if all_face_xs else 0
 
-        # Pulpit Lock: if speaker stays within 15% of frame width, hold rock-solid tripod shot
-        if spread_x <= (orig_w * 0.15) or len(keyframe_obs) < 4:
-            filter_expr = f"crop={crop_w}:{crop_h}:{ideal_crop_x}:0,scale={target_w}:{target_h}:flags=lanczos+accurate_rnd"
+        # Pulpit Lock: if speaker stays within 15% (or 18% for upper body) of frame width, hold rock-solid tripod shot
+        lock_thresh = 0.18 if track_target == "body" else 0.15
+        if spread_x <= (orig_w * lock_thresh) or len(keyframe_obs) < 4:
+            filter_expr = f"crop={crop_w}:{crop_h}:{ideal_crop_x}:{crop_y},scale={target_w}:{target_h}:flags=bicubic"
             logger.info(
-                f"CinemaTrack 3.0 Pulpit Lock: Steady center at X={overall_median_speaker_x} (crop_x={ideal_crop_x}, spread={spread_x}px)."
+                f"CinemaTrack Pulpit Lock ({track_target}): Steady center at X={overall_median_speaker_x} (crop_x={ideal_crop_x}, crop_y={crop_y})."
             )
             return {
                 "mode": "pulpit_lock",
@@ -425,8 +458,8 @@ def analyze_speaker_face_tracking(
                 "filter_crop": filter_expr
             }
 
-        # Stage Pacing Steadicam: 50% comfort deadzone + 2.5s cosine pan + full 3.0s hold after pan ends
-        deadzone_half_w = int(crop_w * 0.25)
+        # Stage Pacing Steadicam: comfort deadzone + 2.5s cosine pan + full 3.0s hold after pan ends
+        deadzone_half_w = int(crop_w * (0.30 if track_target == "body" else 0.25))
         pan_dur = 2.5
         min_hold_after_pan = 3.0
 
@@ -467,7 +500,7 @@ def analyze_speaker_face_tracking(
                 seg["next_x"] = next_seg["x"]
 
         dynamic_x_expr = build_crop_expr(smoothed_timeline, ideal_crop_x)
-        filter_expr = f"crop={crop_w}:{crop_h}:'{dynamic_x_expr}':0,scale={target_w}:{target_h}:flags=lanczos+accurate_rnd"
+        filter_expr = f"crop={crop_w}:{crop_h}:'{dynamic_x_expr}':{crop_y},scale={target_w}:{target_h}:flags=bicubic"
 
         sampled_keyframe_crops = []
         for k in keyframe_obs:
@@ -591,3 +624,153 @@ def analyze_speaker_face_tracking(
         "detections_count": len(observations),
         "filter_crop": filter_expr
     }
+
+
+def apply_face_mosaic_and_motion_track(
+    input_video_path: Path,
+    output_video_path: Path,
+    mosaic_mode: str = "none",
+    mosaic_strength: int = 65,
+    motion_track_label: str = "",
+    ffmpeg_bin: str = "ffmpeg"
+) -> bool:
+    """
+    Frame-by-Frame AI Face Mosaic & Motion-Tracked Label Overlay:
+    - AI Face Mosaic: Detects faces with YuNet and blurs, pixelates, or covers
+      selected/background faces while keeping the primary speaker sharp.
+    - Motion Tracking: Attaches a sleek floating text label that glides smoothly
+      above the primary speaker's face frame-by-frame.
+    """
+    import subprocess
+    m_mode = str(mosaic_mode or "none").lower()
+    label = str(motion_track_label or "").strip()
+    if m_mode == "none" and not label:
+        return False
+
+    cap = cv2.VideoCapture(str(input_video_path))
+    if not cap.isOpened():
+        return False
+
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+
+    scan_w = min(640, w)
+    sf = scan_w / float(max(1, w))
+    scan_h = max(160, int(h * sf))
+    yunet = _get_yunet_detector(scan_w, scan_h)
+    if yunet is None:
+        cap.release()
+        return False
+
+    temp_silent = output_video_path.with_name(f"mtrack_{output_video_path.stem}.mp4")
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(str(temp_silent), fourcc, fps, (w, h))
+
+    strength = max(10, min(100, int(mosaic_strength or 65)))
+    blur_k = int(15 + (strength / 100.0) * 60)
+    if blur_k % 2 == 0:
+        blur_k += 1
+    pix_blocks = max(4, int(18 - (strength / 100.0) * 12))
+
+    last_boxes: List[Tuple[int, int, int, int]] = []
+    smooth_main: Optional[List[float]] = None
+    frame_idx = 0
+
+    try:
+        while True:
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                break
+
+            # Run YuNet every 3rd frame for 3x speed + smooth EMA tracking
+            if frame_idx % 3 == 0:
+                small = cv2.resize(frame, (scan_w, scan_h), interpolation=cv2.INTER_AREA)
+                yunet.setInputSize((scan_w, scan_h))
+                _, dets = yunet.detect(small)
+                cur_boxes = []
+                if dets is not None:
+                    for d in dets:
+                        if float(d[-1]) >= 0.55:
+                            bx = max(0, int(d[0] / sf))
+                            by = max(0, int(d[1] / sf))
+                            bw = max(16, int(d[2] / sf))
+                            bh = max(16, int(d[3] / sf))
+                            cur_boxes.append((bx, by, bw, bh))
+                last_boxes = cur_boxes
+
+            if last_boxes:
+                # Primary speaker is the largest foreground face
+                main_box = max(last_boxes, key=lambda b: b[2] * b[3])
+                if smooth_main is None:
+                    smooth_main = [float(main_box[0]), float(main_box[1]), float(main_box[2]), float(main_box[3])]
+                else:
+                    alpha = 0.25
+                    for k in range(4):
+                        smooth_main[k] = smooth_main[k] * (1.0 - alpha) + float(main_box[k]) * alpha
+
+                # 1. Apply AI Face Mosaic to target faces
+                if m_mode != "none":
+                    for box in last_boxes:
+                        is_main = (box == main_box)
+                        if m_mode in ("blur_bg", "pixelate_bg", "sticker_bg") and is_main:
+                            continue
+                        x1, y1, bw, bh = box
+                        # Slight padding around face
+                        pad_x, pad_y = int(bw * 0.12), int(bh * 0.12)
+                        rx1 = max(0, x1 - pad_x)
+                        ry1 = max(0, y1 - pad_y)
+                        rx2 = min(w, x1 + bw + pad_x)
+                        ry2 = min(h, y1 + bh + pad_y)
+                        if rx2 <= rx1 or ry2 <= ry1:
+                            continue
+                        roi = frame[ry1:ry2, rx1:rx2]
+                        if "pixelate" in m_mode:
+                            small_roi = cv2.resize(roi, (max(2, pix_blocks), max(2, pix_blocks)), interpolation=cv2.INTER_LINEAR)
+                            frame[ry1:ry2, rx1:rx2] = cv2.resize(small_roi, (rx2 - rx1, ry2 - ry1), interpolation=cv2.INTER_NEAREST)
+                        elif "sticker" in m_mode:
+                            cx, cy = (rx1 + rx2) // 2, (ry1 + ry2) // 2
+                            rad = max(12, min(rx2 - rx1, ry2 - ry1) // 2)
+                            cv2.circle(frame, (cx, cy), rad, (40, 180, 255), -1)
+                            cv2.circle(frame, (cx - rad // 3, cy - rad // 5), max(3, rad // 7), (20, 20, 20), -1)
+                            cv2.circle(frame, (cx + rad // 3, cy - rad // 5), max(3, rad // 7), (20, 20, 20), -1)
+                            cv2.ellipse(frame, (cx, cy + rad // 6), (rad // 2, rad // 3), 0, 15, 165, (20, 20, 20), max(2, rad // 9))
+                        else:
+                            frame[ry1:ry2, rx1:rx2] = cv2.GaussianBlur(roi, (blur_k, blur_k), 0)
+
+                # 2. Motion-Tracked Floating Label above main speaker's head
+                if label and smooth_main is not None:
+                    mx, my, mw, mh = [int(v) for v in smooth_main]
+                    font = cv2.FONT_HERSHEY_SIMPLEX
+                    f_scale = max(0.55, w / 1200.0)
+                    thick = max(2, int(f_scale * 2.2))
+                    (tw, th), _ = cv2.getTextSize(label, font, f_scale, thick)
+                    tx = max(16, min(w - tw - 24, mx + (mw // 2) - (tw // 2)))
+                    ty = max(th + 24, my - int(mh * 0.22))
+                    cv2.rectangle(frame, (tx - 14, ty - th - 12), (tx + tw + 14, ty + 10), (18, 18, 28), -1)
+                    cv2.rectangle(frame, (tx - 14, ty - th - 12), (tx + tw + 14, ty + 10), (147, 51, 234), 2)
+                    cv2.putText(frame, label, (tx, ty), font, f_scale, (255, 255, 255), thick, cv2.LINE_AA)
+
+            writer.write(frame)
+            frame_idx += 1
+    finally:
+        cap.release()
+        writer.release()
+
+    # Re-encode video with H.264 and copy pristine AAC audio from input_video_path
+    cmd = [
+        ffmpeg_bin, "-y",
+        "-i", str(temp_silent),
+        "-i", str(input_video_path),
+        "-map", "0:v:0", "-map", "1:a:0?",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
+        "-c:a", "copy", "-movflags", "+faststart",
+        str(output_video_path)
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=180)
+    if temp_silent.exists():
+        try:
+            temp_silent.unlink()
+        except Exception:
+            pass
+    return res.returncode == 0 and output_video_path.exists()

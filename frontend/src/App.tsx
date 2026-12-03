@@ -286,6 +286,12 @@ export default function App() {
   const [burnCaptions, setBurnCaptions] = useState<boolean>(true)
   const [captionStyle, setCaptionStyle] = useState<string>('word_red')
   const [timelineStrategy, setTimelineStrategy] = useState<'timeline_balanced' | 'top_peaks'>('top_peaks')
+  // Camera Tracking, AI Face Mosaic & Motion Tracking State
+  const [trackTarget, setTrackTarget] = useState<'head' | 'body'>('head')
+  const [subjectSizeLock, setSubjectSizeLock] = useState<boolean>(false)
+  const [mosaicMode, setMosaicMode] = useState<'none' | 'blur_bg' | 'pixelate_bg' | 'sticker_bg' | 'blur_all'>('none')
+  const [mosaicStrength, setMosaicStrength] = useState<number>(65)
+  const [motionTrackLabel, setMotionTrackLabel] = useState<string>('')
   // Authentication & Multi-User State
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null)
   const [authToken, setAuthToken] = useState<string>(() => (localStorage.getItem('prune_master_token') || localStorage.getItem('clipmaster_token')) || '')
@@ -1745,7 +1751,12 @@ export default function App() {
           burn_captions: burnCaptions,
           caption_style: captionStyle,
           resolution: resolution,
-          aspect_ratio: targetRatio
+          aspect_ratio: targetRatio,
+          track_target: trackTarget,
+          subject_size_lock: subjectSizeLock,
+          mosaic_mode: mosaicMode,
+          mosaic_strength: mosaicStrength,
+          motion_track_label: motionTrackLabel
         })
       })
       if (!res.ok) throw new Error(`Cut section failed (${res.status})`)
@@ -1903,7 +1914,12 @@ export default function App() {
           burn_captions: burnCaptions,
           caption_style: captionStyle,
           resolution: resolution,
-          aspect_ratio: aspectRatio
+          aspect_ratio: aspectRatio,
+          track_target: trackTarget,
+          subject_size_lock: subjectSizeLock,
+          mosaic_mode: mosaicMode,
+          mosaic_strength: mosaicStrength,
+          motion_track_label: motionTrackLabel
         })
       })
       if (!res.ok) throw new Error(`Long highlight request failed (${res.status})`)
@@ -2126,7 +2142,12 @@ export default function App() {
           burn_captions: burnCaptions,
           caption_style: captionStyle,
           resolution: resolution,
-          aspect_ratio: aspectRatio
+          aspect_ratio: aspectRatio,
+          track_target: trackTarget,
+          subject_size_lock: subjectSizeLock,
+          mosaic_mode: mosaicMode,
+          mosaic_strength: mosaicStrength,
+          motion_track_label: motionTrackLabel
         })
       })
 
@@ -4710,6 +4731,87 @@ export default function App() {
                         {aspectRatio === '9:16'
                           ? 'Tracks and centers the speaker for mobile feeds.'
                           : 'Renders in 16:9 landscape for YouTube & presentations.'}
+                      </span>
+                    </div>
+                  </div>
+                  {/* AI Camera Tracking (Head/Body + Size Lock), Face Mosaic & Motion Track Label */}
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <div className="p-3.5 rounded-xl bg-[#0b0b10] border border-[#22222c] space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-zinc-300">🎥 Camera Tracking</span>
+                        <label className="flex items-center gap-1.5 text-[10px] text-purple-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={subjectSizeLock}
+                            onChange={(e) => setSubjectSizeLock(e.target.checked)}
+                            className="accent-purple-500"
+                          />
+                          <span>🔒 Subject Size Lock</span>
+                        </label>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5 text-xs">
+                        <button
+                          type="button"
+                          onClick={() => setTrackTarget('head')}
+                          className={`py-1.5 px-2 rounded-lg border text-[11px] font-semibold transition-all ${
+                            trackTarget === 'head' ? 'bg-purple-950/60 border-purple-500 text-purple-200' : 'bg-[#121218] border-zinc-800 text-zinc-400'
+                          }`}
+                        >
+                          🎯 Follow Head
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setTrackTarget('body')}
+                          className={`py-1.5 px-2 rounded-lg border text-[11px] font-semibold transition-all ${
+                            trackTarget === 'body' ? 'bg-purple-950/60 border-purple-500 text-purple-200' : 'bg-[#121218] border-zinc-800 text-zinc-400'
+                          }`}
+                        >
+                          🧍 Upper Body
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="p-3.5 rounded-xl bg-[#0b0b10] border border-[#22222c] space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-zinc-300">🫥 AI Face Mosaic</span>
+                        {mosaicMode !== 'none' && (
+                          <span className="text-[10px] font-mono text-cyan-400">{mosaicStrength}%</span>
+                        )}
+                      </div>
+                      <select
+                        value={mosaicMode}
+                        onChange={(e) => setMosaicMode(e.target.value as any)}
+                        className="w-full bg-[#121218] border border-[#262633] rounded-lg px-2.5 py-1.5 text-xs text-zinc-200 focus:outline-none focus:border-purple-500"
+                      >
+                        <option value="none">Off (No Face Mosaic)</option>
+                        <option value="blur_bg">🌫️ Blur Other Faces (Keep Speaker Sharp)</option>
+                        <option value="pixelate_bg">🟦 Pixelate Other Faces</option>
+                        <option value="sticker_bg">😎 Emoji Cover Other Faces</option>
+                        <option value="blur_all">🔒 Blur All Detected Faces</option>
+                      </select>
+                      {mosaicMode !== 'none' && (
+                        <input
+                          type="range"
+                          min={15}
+                          max={100}
+                          value={mosaicStrength}
+                          onChange={(e) => setMosaicStrength(Number(e.target.value))}
+                          className="w-full accent-cyan-500 h-1.5 bg-zinc-800 rounded-lg cursor-pointer"
+                        />
+                      )}
+                    </div>
+
+                    <div className="p-3.5 rounded-xl bg-[#0b0b10] border border-[#22222c] space-y-2">
+                      <span className="text-xs font-semibold text-zinc-300 block">🏷️ Motion-Tracked Face Label</span>
+                      <input
+                        type="text"
+                        value={motionTrackLabel}
+                        onChange={(e) => setMotionTrackLabel(e.target.value)}
+                        placeholder="Optional (e.g. Apostle Arome)"
+                        className="w-full bg-[#121218] border border-[#262633] rounded-lg px-2.5 py-1.5 text-xs text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-purple-500"
+                      />
+                      <span className="text-[10px] text-zinc-500 block leading-tight">
+                        Follows the speaker&apos;s face frame-by-frame if entered.
                       </span>
                     </div>
                   </div>

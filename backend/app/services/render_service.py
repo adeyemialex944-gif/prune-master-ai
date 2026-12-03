@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Dict, Any, List, Optional, Callable
 
 from app.config import FFMPEG_BIN, TEMP_DIR, CLIPS_DIR
-from app.services.face_tracker_service import analyze_speaker_face_tracking
+from app.services.face_tracker_service import analyze_speaker_face_tracking, apply_face_mosaic_and_motion_track
 
 logger = logging.getLogger(__name__)
 
@@ -488,7 +488,12 @@ def render_vertical_clip(
     crop_x_percent: Optional[float] = None,
     video_quality: str = "high",
     hook_start: Optional[float] = None,
-    hook_end: Optional[float] = None
+    hook_end: Optional[float] = None,
+    track_target: str = "head",
+    subject_size_lock: bool = False,
+    mosaic_mode: str = "none",
+    mosaic_strength: int = 65,
+    motion_track_label: str = ""
 ) -> bool:
     """
     Renders a clip (9:16 vertical or 16:9 widescreen) using FFmpeg with framing
@@ -555,7 +560,9 @@ def render_vertical_clip(
                 target_w=target_w,
                 target_h=target_h,
                 crop_x_percent=crop_x_percent,
-                framing_mode=framing_mode
+                framing_mode=framing_mode,
+                track_target=track_target,
+                subject_size_lock=subject_size_lock
             )
             filtergraph = face_info.get(
                 "filter_crop",
@@ -813,7 +820,12 @@ def render_vertical_clip(
 
                 if progress_callback:
                     progress_callback(100, f"{aspect_label} clip ready!")
-                return output_clip_path.exists() and output_clip_path.stat().st_size > 0
+                ok_final = output_clip_path.exists() and output_clip_path.stat().st_size > 0
+                if ok_final and (str(mosaic_mode or "none") != "none" or str(motion_track_label or "").strip()):
+                    tmp_fx = output_clip_path.with_name(f"fx_{output_clip_path.name}")
+                    if apply_face_mosaic_and_motion_track(output_clip_path, tmp_fx, mosaic_mode=mosaic_mode, mosaic_strength=mosaic_strength, motion_track_label=motion_track_label, ffmpeg_bin=ffmpeg_bin):
+                        tmp_fx.replace(output_clip_path)
+                return ok_final
             finally:
                 for p in (temp_hook_mp4, temp_main_mp4, concat_txt, main_ass_file):
                     if p and p.exists():
@@ -823,6 +835,10 @@ def render_vertical_clip(
                             pass
         else:
             ok = _run_ffmpeg_single(start_time, duration, filtergraph, output_clip_path, report_progress=True)
+            if ok and (str(mosaic_mode or "none") != "none" or str(motion_track_label or "").strip()):
+                tmp_fx = output_clip_path.with_name(f"fx_{output_clip_path.name}")
+                if apply_face_mosaic_and_motion_track(output_clip_path, tmp_fx, mosaic_mode=mosaic_mode, mosaic_strength=mosaic_strength, motion_track_label=motion_track_label, ffmpeg_bin=ffmpeg_bin):
+                    tmp_fx.replace(output_clip_path)
             if ok and progress_callback:
                 progress_callback(100, f"{aspect_label} clip ready!")
             return ok

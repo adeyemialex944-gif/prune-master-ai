@@ -1782,6 +1782,11 @@ class CutSegmentsRequest(BaseModel):
     caption_style: Optional[str] = "word_red"
     resolution: Optional[str] = "1080p"
     aspect_ratio: Optional[str] = "9:16"
+    track_target: Optional[str] = "head"
+    subject_size_lock: Optional[bool] = False
+    mosaic_mode: Optional[str] = "none"
+    mosaic_strength: Optional[int] = 65
+    motion_track_label: Optional[str] = ""
 
 def run_cut_selected_segments_worker(
     video_id: int,
@@ -1791,7 +1796,12 @@ def run_cut_selected_segments_worker(
     burn_captions: bool = True,
     caption_style: str = "word_red",
     resolution: str = "1080p",
-    aspect_ratio: str = "9:16"
+    aspect_ratio: str = "9:16",
+    track_target: str = "head",
+    subject_size_lock: bool = False,
+    mosaic_mode: str = "none",
+    mosaic_strength: int = 65,
+    motion_track_label: str = ""
 ):
     db = SessionLocal()
     try:
@@ -1889,7 +1899,12 @@ def run_cut_selected_segments_worker(
                     burn_captions=burn_captions,
                     aspect_ratio=cur_ratio,
                     hook_start=hook_s,
-                    hook_end=hook_e
+                    hook_end=hook_e,
+                    track_target=track_target,
+                    subject_size_lock=subject_size_lock,
+                    mosaic_mode=mosaic_mode,
+                    mosaic_strength=mosaic_strength,
+                    motion_track_label=motion_track_label
                 )
 
                 clip.file_path = f"/media/clips/{out_name}"
@@ -2141,7 +2156,12 @@ def cut_selected_video_segments(
         burn_captions=req.burn_captions if req.burn_captions is not None else True,
         caption_style=req.caption_style or "word_red",
         resolution=req.resolution or "1080p",
-        aspect_ratio=req.aspect_ratio or "9:16"
+        aspect_ratio=req.aspect_ratio or "9:16",
+        track_target=req.track_target or "head",
+        subject_size_lock=bool(req.subject_size_lock),
+        mosaic_mode=req.mosaic_mode or "none",
+        mosaic_strength=int(req.mosaic_strength or 65),
+        motion_track_label=req.motion_track_label or ""
     )
 
     return {
