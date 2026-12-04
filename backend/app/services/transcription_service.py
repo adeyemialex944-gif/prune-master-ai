@@ -307,9 +307,11 @@ def transcribe_with_gemini_flash(
                 polished_segments, _ = polish_transcript_segments(formatted_segments)
 
                 total_dur = max(seg["end"] for seg in polished_segments)
-                if actual_audio_dur > 25.0 and total_dur < (actual_audio_dur * 0.35):
+                if actual_audio_dur > 25.0 and (
+                    total_dur < (actual_audio_dur * 0.50) or total_dur > (actual_audio_dur * 1.15)
+                ):
                     logger.warning(
-                        f"Gemini {model} returned truncated transcript ({total_dur:.1f}s vs audio {actual_audio_dur:.1f}s). Rejecting."
+                        f"Gemini {model} returned drifted/truncated transcript ({total_dur:.1f}s vs audio {actual_audio_dur:.1f}s). Rejecting."
                     )
                     continue
 
@@ -348,16 +350,17 @@ def transcribe_audio_file(
 ) -> Dict[str, Any]:
     """
     Main transcription entry point:
-    1. If a Gemini API key is available, uses ultra-fast Gemini Flash (takes ~3-5s).
-    2. If absent or upon failure/rate limit, falls back gracefully to local Faster-Whisper.
+    1. Uses local Faster-Whisper first for acoustic word-level timestamp alignment
+       so burned-in captions stay strictly in sync with spoken audio (zero LLM drift).
+    2. Falls back to Gemini Flash only if local Faster-Whisper fails or is unavailable.
     """
-    if api_key and api_key.strip():
-        try:
+    try:
+        logger.info("Using local faster-whisper engine for frame-accurate caption sync.")
+        return _transcribe_with_whisper(audio_path, model_size, progress_callback)
+    except Exception as e:
+        logger.warning(f"Local faster-whisper failed ({e}). Attempting Gemini Flash fallback.")
+        if api_key and api_key.strip():
             gemini_res = transcribe_with_gemini_flash(audio_path, api_key.strip(), progress_callback)
             if gemini_res:
                 return gemini_res
-        except Exception as e:
-            logger.warning(f"Gemini Flash failed ({e}). Falling back to faster-whisper.")
-
-    logger.info("Using local faster-whisper engine for transcription.")
-    return _transcribe_with_whisper(audio_path, model_size, progress_callback)
+        raise
