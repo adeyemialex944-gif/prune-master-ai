@@ -76,6 +76,27 @@ def sanitize_filename(filename: str) -> str:
     return re.sub(r'[^\w\.-]', '_', filename)
 
 
+def _resolve_transcript_path(video: Video, db: Optional[Session] = None) -> Optional[Path]:
+    """Return the existing transcript Path only when video.transcript_path is set.
+
+    Never falls back to {video.id}_transcript.json when video.transcript_path is None,
+    preventing a newly uploaded video from inheriting an orphan transcript left behind
+    by a previously deleted video that shared the same SQLite row ID.
+    """
+    if not video.transcript_path:
+        return None
+    p = Path(video.transcript_path)
+    if p.exists():
+        return p
+    local_p = TRANSCRIPTS_DIR / p.name
+    if local_p.exists():
+        video.transcript_path = str(local_p)
+        if db is not None:
+            db.commit()
+        return local_p
+    return None
+
+
 
 def run_transcription_worker(video_id: int, job_id: str, model_size: str):
 
@@ -304,9 +325,11 @@ def run_mine_clips_worker(
 
         # 2. Transcribe if needed
 
-        t_file = TRANSCRIPTS_DIR / f"{video.id}_transcript.json"
+        existing_t = _resolve_transcript_path(video, db)
 
-        if not t_file.exists():
+        t_file = existing_t or (TRANSCRIPTS_DIR / f"{video.id}_transcript.json")
+
+        if not existing_t:
 
             job.progress = 10
 
@@ -952,18 +975,7 @@ def get_transcript(video_id: int, db: Session = Depends(get_db)):
 
 
 
-    t_path = None
-    if video.transcript_path and Path(video.transcript_path).exists():
-        t_path = Path(video.transcript_path)
-    elif (TRANSCRIPTS_DIR / f"{video.id}_transcript.json").exists():
-        t_path = TRANSCRIPTS_DIR / f"{video.id}_transcript.json"
-        video.transcript_path = str(t_path)
-        db.commit()
-    elif video.transcript_path and (TRANSCRIPTS_DIR / Path(video.transcript_path).name).exists():
-        t_path = TRANSCRIPTS_DIR / Path(video.transcript_path).name
-        video.transcript_path = str(t_path)
-        db.commit()
-
+    t_path = _resolve_transcript_path(video, db)
     if not t_path or not t_path.exists():
         raise HTTPException(status_code=404, detail="Transcript not ready yet")
 
@@ -986,17 +998,7 @@ def polish_video_transcript(video_id: int, db: Session = Depends(get_db)):
     if not video:
         raise HTTPException(status_code=404, detail="Video not found")
 
-    t_path = None
-    if video.transcript_path and Path(video.transcript_path).exists():
-        t_path = Path(video.transcript_path)
-    elif (TRANSCRIPTS_DIR / f"{video.id}_transcript.json").exists():
-        t_path = TRANSCRIPTS_DIR / f"{video.id}_transcript.json"
-        video.transcript_path = str(t_path)
-        db.commit()
-    elif video.transcript_path and (TRANSCRIPTS_DIR / Path(video.transcript_path).name).exists():
-        t_path = TRANSCRIPTS_DIR / Path(video.transcript_path).name
-        video.transcript_path = str(t_path)
-        db.commit()
+    t_path = _resolve_transcript_path(video, db)
 
     if not t_path or not t_path.exists():
         raise HTTPException(status_code=404, detail="Transcript file does not exist yet")
@@ -1090,9 +1092,13 @@ def delete_video(video_id: int, db: Session = Depends(get_db)):
 
 
 
+    transcript_candidates = {TRANSCRIPTS_DIR / f"{video.id}_transcript.json"}
+
     if video.transcript_path:
 
-        trans_file = Path(video.transcript_path)
+        transcript_candidates.add(Path(video.transcript_path))
+
+    for trans_file in transcript_candidates:
 
         if trans_file.exists():
 
@@ -1607,8 +1613,9 @@ def run_analyze_video_worker(
             db.commit()
 
         # 2. Transcribe if needed
-        t_file = TRANSCRIPTS_DIR / f"{video.id}_transcript.json"
-        if not t_file.exists():
+        existing_t = _resolve_transcript_path(video, db)
+        t_file = existing_t or (TRANSCRIPTS_DIR / f"{video.id}_transcript.json")
+        if not existing_t:
             job.progress = 20
             job.message = "Listening to speech with Whisper AI..."
             db.commit()
@@ -1688,10 +1695,10 @@ def analyze_video_moments(
     if not video:
         raise HTTPException(status_code=404, detail="Video not found")
 
-    t_file = Path(video.transcript_path) if video.transcript_path else (TRANSCRIPTS_DIR / f"{video.id}_transcript.json")
+    t_file = _resolve_transcript_path(video, db)
 
     # If transcript already exists on disk, validate it covers the video duration before using it
-    if t_file.exists():
+    if t_file and t_file.exists():
         with open(t_file, "r", encoding="utf-8") as f:
             tdata = json.load(f)
         t_dur = float(tdata.get("duration", 0.0) or 0.0)
@@ -1810,9 +1817,9 @@ def run_cut_selected_segments_worker(
         if not video or not job:
             return
 
-        t_file = Path(video.transcript_path) if video.transcript_path else (TRANSCRIPTS_DIR / f"{video.id}_transcript.json")
+        t_file = _resolve_transcript_path(video, db)
         tdata = {}
-        if t_file.exists():
+        if t_file and t_file.exists():
             with open(t_file, "r", encoding="utf-8") as f:
                 tdata = json.load(f)
 
@@ -1934,8 +1941,9 @@ def run_sections_worker(video_id: int, job_id: str):
         job = db.query(Job).filter(Job.id == job_id).first()
         if not video or not job:
             return
-        t_file = Path(video.transcript_path) if video.transcript_path else (TRANSCRIPTS_DIR / f"{video.id}_transcript.json")
-        if not t_file.exists():
+        existing_t = _resolve_transcript_path(video, db)
+        t_file = existing_t or (TRANSCRIPTS_DIR / f"{video.id}_transcript.json")
+        if not existing_t:
             job.progress = 15
             job.message = "Transcribing full video to separate into topical sections..."
             db.commit()
@@ -1984,8 +1992,8 @@ def get_video_topic_sections(
     if not video:
         raise HTTPException(status_code=404, detail="Video not found")
 
-    t_file = Path(video.transcript_path) if video.transcript_path else (TRANSCRIPTS_DIR / f"{video.id}_transcript.json")
-    if t_file.exists():
+    t_file = _resolve_transcript_path(video, db)
+    if t_file and t_file.exists():
         with open(t_file, "r", encoding="utf-8") as f:
             tdata = json.load(f)
         t_dur = float(tdata.get("duration", 0.0) or 0.0)
@@ -2027,8 +2035,9 @@ def run_long_highlight_worker(
         job = db.query(Job).filter(Job.id == job_id).first()
         if not video or not job:
             return
-        t_file = Path(video.transcript_path) if video.transcript_path else (TRANSCRIPTS_DIR / f"{video.id}_transcript.json")
-        if not t_file.exists():
+        existing_t = _resolve_transcript_path(video, db)
+        t_file = existing_t or (TRANSCRIPTS_DIR / f"{video.id}_transcript.json")
+        if not existing_t:
             job.progress = 15
             job.message = f"Transcribing sermon to find best {target_minutes}-minute highlight..."
             db.commit()
